@@ -7,6 +7,5 @@ edition = "2021"
 anyhow = { workspace = true }
 genealogy-types = { path = "../genealogy-types" }
 database = { path = "../database" }
-neo4rs = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }

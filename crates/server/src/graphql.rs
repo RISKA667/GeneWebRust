@@ -15,10 +15,12 @@ use async_graphql::{
 use auth::{AccessError, Viewer};
 use chrono::{NaiveDate, Utc};
 use database::{
+    GraphRepository,
     DatabasePool, FamilyChanges, FamilyDraft, FamilyEventNew, FamilyEventRecord, FamilyRepository,
     PersonRepository, PersonUpdate,
 };
-use genealogy_core::consanguinity::ConsanguinityCalculator;
+use genealogy_core::consanguinity::{pedigree_from, ConsanguinityCalculator};
+use genealogy_core::relationship;
 use genealogy_types::{Family, FamilyId, Person, PersonId, Sex, WizardId};
 use uuid::Uuid;
 
@@ -84,19 +86,31 @@ fn not_found() -> async_graphql::Error {
 /// Nombre maximal de générations accepté par la requête `ancestors`.
 const MAX_ANCESTOR_GENERATIONS: u32 = 30;
 
-/// Construit la requête Cypher des ascendants. Neo4j n'accepte pas de
-/// paramètre dans les bornes d'un chemin de longueur variable : la borne est
-/// donc validée puis insérée dans le texte de la requête.
-fn ancestors_cypher(generations: u32) -> Result<String, String> {
+/// Valide le nombre de générations demandé pour `ancestors`.
+fn check_generations(generations: u32) -> Result<u32, String> {
     if !(1..=MAX_ANCESTOR_GENERATIONS).contains(&generations) {
         return Err(format!(
             "`generations` doit être compris entre 1 et {MAX_ANCESTOR_GENERATIONS} (reçu : {generations})"
         ));
     }
-    Ok(format!(
-        "MATCH (p:Person {{id: $id}})-[:CHILD_OF*1..{generations}]->(ancestor:Person) \
-         RETURN DISTINCT ancestor.id AS id"
-    ))
+    Ok(generations)
+}
+
+/// Nombre de liens de parenté renvoyés au plus (implexe).
+pub const MAX_RELATIONSHIP_LINKS: usize = 5;
+
+/// « Prénom de NOM » d'une fiche.
+fn display_name(person: &Person) -> String {
+    [
+        Some(person.first_name.as_str()),
+        person.surname_prefix.as_deref(),
+        Some(person.surname.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(" ")
 }
 
 #[derive(Default)]
@@ -144,27 +158,25 @@ impl QueryRoot {
         let viewer = viewer(ctx);
         let db = ctx.data::<DatabasePool>()?.clone();
         let uuid = parse_uuid(&person_id)?;
-        let cypher = ancestors_cypher(generations).map_err(async_graphql::Error::new)?;
+        let generations = check_generations(generations).map_err(async_graphql::Error::new)?;
         let repo = PersonRepository::new(db.clone());
         if visible_person(&repo, viewer, PersonId(uuid)).await?.is_none() {
             return Err(not_found());
         }
 
-        let query = neo4rs::query(&cypher).param("id", uuid.to_string());
-        let mut result = db.neo4j.execute(query).await?;
-        let mut ids = Vec::new();
-        while let Some(row) = result.next().await? {
-            let id: String = row.get("id")?;
-            ids.push(Uuid::parse_str(&id)?);
-        }
-
-        let mut ancestors = Vec::new();
-        for id in ids {
-            if let Some(person) = visible_person(&repo, viewer, PersonId(id)).await? {
-                ancestors.push(PersonPayload::for_viewer(person, viewer));
-            }
-        }
-        Ok(ancestors)
+        // Requête récursive PostgreSQL : ascendants à distance minimale.
+        let ids: Vec<PersonId> = GraphRepository::new(db.postgres.clone())
+            .ancestors(PersonId(uuid), generations)
+            .await?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let mut found = visible_persons(&repo, viewer, &ids).await?;
+        Ok(ids
+            .iter()
+            .filter_map(|id| found.remove(id))
+            .map(|person| PersonPayload::for_viewer(person, viewer))
+            .collect())
     }
 
     #[graphql(complexity = 200)]
@@ -180,8 +192,10 @@ impl QueryRoot {
         Ok(calculator.calculate(id).await?)
     }
 
-    /// Distance de parenté entre deux fiches visibles, par les seuls liens
-    /// `CHILD_OF` et dans la limite de `MAX_RELATIONSHIP_DISTANCE`.
+    /// Lien de parenté par le sang entre deux fiches visibles, nommé en
+    /// français (« cousin germain », « arrière-grand-mère »…), avec les
+    /// degrés et le coefficient de parenté. `null` sans ancêtre commun connu.
+    /// Les ancêtres communs privés ne sont pas cités aux visiteurs.
     #[graphql(complexity = "100 + child_complexity")]
     async fn calculate_relationship(
         &self,
@@ -190,31 +204,71 @@ impl QueryRoot {
         person2_id: ID,
     ) -> async_graphql::Result<Option<RelationshipPayload>> {
         let viewer = viewer(ctx);
-        let uuid1 = parse_uuid(&person1_id)?;
-        let uuid2 = parse_uuid(&person2_id)?;
+        let a = PersonId(parse_uuid(&person1_id)?);
+        let b = PersonId(parse_uuid(&person2_id)?);
         let db = ctx.data::<DatabasePool>()?.clone();
         let repo = PersonRepository::new(db.clone());
-        for id in [uuid1, uuid2] {
-            if visible_person(&repo, viewer, PersonId(id)).await?.is_none() {
-                return Err(not_found());
-            }
+        let Some(pa) = visible_person(&repo, viewer, a).await? else {
+            return Err(not_found());
+        };
+        let Some(pb) = visible_person(&repo, viewer, b).await? else {
+            return Err(not_found());
+        };
+        if a == b {
+            return Ok(None);
         }
-        let query = neo4rs::query(&relationship_cypher())
-            .param("id1", uuid1.to_string())
-            .param("id2", uuid2.to_string());
 
-        let mut result = db.neo4j.execute(query).await?;
-        if let Some(row) = result.next().await? {
-            let distance: i64 = row.get("distance")?;
-            Ok(Some(RelationshipPayload {
-                person1: person1_id,
-                person2: person2_id,
-                degree: distance as u32,
-                description: format_relationship(distance as u32),
-            }))
-        } else {
-            Ok(None)
+        let ancestry = GraphRepository::new(db.postgres.clone())
+            .ancestry(&[a, b])
+            .await?;
+        let (links, kinship) = tokio::task::spawn_blocking(move || {
+            let parents: HashMap<PersonId, (Option<PersonId>, Option<PersonId>)> = ancestry
+                .iter()
+                .map(|(child, p)| (*child, (p.father, p.mother)))
+                .collect();
+            let links = relationship::find_links(a, b, &parents, MAX_RELATIONSHIP_LINKS);
+            let kinship = pedigree_from(&ancestry).kinship(a, b).ok();
+            (links, kinship)
+        })
+        .await?;
+        if links.is_empty() {
+            return Ok(None);
         }
+
+        let ancestor_ids: Vec<PersonId> = links.iter().flat_map(|l| l.ancestors.clone()).collect();
+        let found = visible_persons(&repo, viewer, &ancestor_ids).await?;
+        let (name_a, name_b) = (display_name(&pa), display_name(&pb));
+        let links: Vec<RelationshipLinkPayload> = links
+            .iter()
+            .map(|link| {
+                let label = relationship::label(link, pa.sex);
+                RelationshipLinkPayload {
+                    sentence: relationship::sentence(&name_a, &name_b, &label, pa.sex),
+                    label,
+                    generations_from_person1: link.up_from_a,
+                    generations_from_person2: link.up_from_b,
+                    civil_degree: link.civil_degree(),
+                    canonical_degree: link.canonical_degree(),
+                    half: link.half,
+                    common_ancestors: link
+                        .ancestors
+                        .iter()
+                        .filter_map(|id| found.get(id))
+                        .map(|p| PersonPayload::for_viewer(p.clone(), viewer))
+                        .collect(),
+                }
+            })
+            .collect();
+        let main = &links[0];
+        Ok(Some(RelationshipPayload {
+            person1: person1_id,
+            person2: person2_id,
+            degree: main.civil_degree,
+            description: main.sentence.clone(),
+            label: main.label.clone(),
+            kinship,
+            links,
+        }))
     }
 }
 
@@ -410,16 +464,6 @@ impl TreeQuery {
 
 #[derive(Default)]
 pub struct TreeQuery;
-
-/// Longueur maximale d'un chemin de parenté recherché.
-pub const MAX_RELATIONSHIP_DISTANCE: u32 = 40;
-
-fn relationship_cypher() -> String {
-    format!(
-        "MATCH path = shortestPath((p1:Person {{id: $id1}})-[:CHILD_OF*..{MAX_RELATIONSHIP_DISTANCE}]-(p2:Person {{id: $id2}})) \
-         RETURN length(path) AS distance"
-    )
-}
 
 #[derive(Default)]
 pub struct MutationRoot;
@@ -705,22 +749,39 @@ struct FamilyEventInput {
     notes: Option<String>,
 }
 
+/// Lien de parenté entre deux personnes (le plus proche en tête).
 #[derive(SimpleObject)]
 struct RelationshipPayload {
     person1: ID,
     person2: ID,
+    /// Degré civil du lien le plus proche (nombre de générations qui
+    /// séparent les deux personnes en passant par l'ancêtre commun).
     degree: u32,
+    /// Phrase : « Louis Martin est l'arrière-grand-père d'Emma Martin ».
     description: String,
+    /// Nom de la parenté de la première personne envers la seconde.
+    label: String,
+    /// Coefficient de parenté (probabilité qu'un gène tiré au hasard chez
+    /// chacune soit identique par descendance).
+    kinship: Option<f64>,
+    /// Tous les liens trouvés (plusieurs en cas d'implexe), du plus proche
+    /// au plus éloigné.
+    links: Vec<RelationshipLinkPayload>,
 }
 
-fn format_relationship(degree: u32) -> String {
-    match degree {
-        0 => "Même personne".into(),
-        1 => "Lien parent/enfant".into(),
-        2 => "Fratrie ou grand-parent".into(),
-        3 => "Oncle/Tante ou arrière-grand-parent".into(),
-        n => format!("Relation au {}e degré", n),
-    }
+#[derive(SimpleObject)]
+#[graphql(name = "RelationshipLink")]
+struct RelationshipLinkPayload {
+    label: String,
+    sentence: String,
+    generations_from_person1: u32,
+    generations_from_person2: u32,
+    civil_degree: u32,
+    canonical_degree: u32,
+    /// Demi-lien : les deux lignées descendent de deux unions différentes.
+    half: bool,
+    /// Ancêtres communs à la jonction (visibles seulement).
+    common_ancestors: Vec<PersonPayload>,
 }
 
 #[derive(Clone, SimpleObject)]
@@ -885,19 +946,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn borne_de_generations_inseree_dans_la_requete() {
-        let cypher = ancestors_cypher(4).unwrap();
-        assert!(cypher.contains("[:CHILD_OF*1..4]"), "{cypher}");
-        assert!(!cypher.contains("$gen"));
-        assert!(cypher.contains("$id"));
-    }
-
-    #[test]
     fn borne_de_generations_validee() {
-        assert!(ancestors_cypher(0).is_err());
-        assert!(ancestors_cypher(MAX_ANCESTOR_GENERATIONS).is_ok());
-        assert!(ancestors_cypher(MAX_ANCESTOR_GENERATIONS + 1).is_err());
-        assert!(ancestors_cypher(u32::MAX).is_err());
+        assert!(check_generations(0).is_err());
+        assert_eq!(check_generations(4), Ok(4));
+        assert!(check_generations(MAX_ANCESTOR_GENERATIONS).is_ok());
+        assert!(check_generations(MAX_ANCESTOR_GENERATIONS + 1).is_err());
+        assert!(check_generations(u32::MAX).is_err());
     }
 
     use auth::WizardIdentity;

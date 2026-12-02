@@ -1,15 +1,25 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use anyhow::{anyhow, Result};
-use database::DatabasePool;
+use database::{DatabasePool, GraphRepository, ParentPair};
 use genealogy_types::PersonId;
-use neo4rs::query;
-use uuid::Uuid;
 
 use crate::kinship::Pedigree;
 
-/// Calculateur de consanguinité : charge l'ascendance depuis Neo4j puis
-/// applique le calcul pur de [`crate::kinship`].
+/// Construit le graphe d'ascendance utilisé par les calculs purs.
+pub fn pedigree_from(ancestry: &HashMap<PersonId, ParentPair>) -> Pedigree<PersonId> {
+    let mut pedigree = Pedigree::new();
+    for (child, parents) in ancestry {
+        for parent in [parents.father, parents.mother].into_iter().flatten() {
+            pedigree.add_parent(*child, parent);
+        }
+    }
+    pedigree
+}
+
+/// Calculateur de consanguinité : charge toute l'ascendance depuis
+/// PostgreSQL (une requête récursive) puis applique le calcul pur de
+/// [`crate::kinship`].
 pub struct ConsanguinityCalculator {
     db: DatabasePool,
     cache: HashMap<PersonId, f64>,
@@ -29,7 +39,10 @@ impl ConsanguinityCalculator {
             return Ok(*value);
         }
 
-        let pedigree = self.load_pedigree(person_id).await?;
+        let ancestry = GraphRepository::new(self.db.postgres.clone())
+            .ancestry(&[person_id])
+            .await?;
+        let pedigree = pedigree_from(&ancestry);
         // Calcul CPU potentiellement long : hors des threads de l'exécuteur.
         let coeff = tokio::task::spawn_blocking(move || pedigree.inbreeding(person_id))
             .await?
@@ -39,48 +52,56 @@ impl ConsanguinityCalculator {
         Ok(coeff)
     }
 
-    /// Charge toute l'ascendance, sans limite de générations, par vagues (une
-    /// requête par génération). Chaque individu n'est visité qu'une fois : pas
-    /// d'énumération de chemins, donc pas d'explosion combinatoire en cas
-    /// d'implexe, et la boucle termine même si les données contiennent un
-    /// cycle (signalé ensuite par le calcul).
-    async fn load_pedigree(&self, root: PersonId) -> Result<Pedigree<PersonId>> {
-        let mut pedigree = Pedigree::new();
-        let mut visited: HashSet<PersonId> = HashSet::from([root]);
-        let mut frontier = vec![root];
-
-        while !frontier.is_empty() {
-            let ids: Vec<String> = frontier.iter().map(|p| p.0.to_string()).collect();
-            let cypher = query(
-                "UNWIND $ids AS cid
-                 MATCH (c:Person {id: cid})-[:CHILD_OF]->(p:Person)
-                 RETURN c.id AS child, p.id AS parent",
-            )
-            .param("ids", ids);
-
-            let mut result = self.db.neo4j.execute(cypher).await?;
-            let mut next = Vec::new();
-            while let Some(row) = result.next().await? {
-                let child: String = row.get("child")?;
-                let parent: String = row.get("parent")?;
-                let child = PersonId(Uuid::parse_str(&child)?);
-                let parent = PersonId(Uuid::parse_str(&parent)?);
-                pedigree.add_parent(child, parent);
-                if visited.insert(parent) {
-                    next.push(parent);
-                }
-            }
-            frontier = next;
-        }
-
-        Ok(pedigree)
-    }
-
     pub fn cache_len(&self) -> usize {
         self.cache.len()
     }
 
     pub fn clear_cache(&mut self) {
         self.cache.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn pid() -> PersonId {
+        PersonId(Uuid::new_v4())
+    }
+
+    #[test]
+    fn graphe_depuis_les_couples_de_parents() {
+        let (gp, gm, frere, soeur, enfant) = (pid(), pid(), pid(), pid(), pid());
+        let couple = ParentPair {
+            father: Some(gp),
+            mother: Some(gm),
+        };
+        let ancestry = HashMap::from([
+            (frere, couple),
+            (soeur, couple),
+            (
+                enfant,
+                ParentPair {
+                    father: Some(frere),
+                    mother: Some(soeur),
+                },
+            ),
+        ]);
+        let pedigree = pedigree_from(&ancestry);
+        assert_eq!(pedigree.inbreeding(enfant).unwrap(), 0.25);
+    }
+
+    #[test]
+    fn parent_inconnu_ignore() {
+        let (enfant, mere) = (pid(), pid());
+        let ancestry = HashMap::from([(
+            enfant,
+            ParentPair {
+                father: None,
+                mother: Some(mere),
+            },
+        )]);
+        assert_eq!(pedigree_from(&ancestry).inbreeding(enfant).unwrap(), 0.0);
     }
 }

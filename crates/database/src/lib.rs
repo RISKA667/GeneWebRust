@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use anyhow::{anyhow, Result};
 use genealogy_types::{Family, FamilyId, Person, PersonId, Sex, WizardId};
-use neo4rs::{query, Graph};
 use redis::{aio::ConnectionManager, AsyncCommands};
 use serde_json::json;
 use sqlx::{postgres::PgPoolOptions, PgPool, Row, Transaction, QueryBuilder, Postgres};
@@ -11,9 +10,11 @@ use uuid::Uuid;
 
 pub mod auth_store;
 pub mod events;
+pub mod graph;
 pub mod places;
 
 pub use auth_store::{RateCounter, SessionStore, WizardRecord, WizardRepository};
+pub use graph::{GraphRepository, ParentPair, MAX_ANCESTOR_DEPTH};
 pub use places::{
     Coordinates, CoordinatesSource, PlaceDraft, PlaceEvent, PlaceIndexEntry, PlaceRecord, PlaceRef,
     PlaceRepository, PlaceUsage,
@@ -28,27 +29,22 @@ type PgTx<'a> = Transaction<'a, Postgres>;
 #[derive(Clone)]
 pub struct DatabasePool {
     pub postgres: PgPool,
-    pub neo4j: Graph,
     pub redis: ConnectionManager,
 }
 
 impl DatabasePool {
-    pub async fn new(postgres_url: &str, neo4j_url: &str, redis_url: &str) -> Result<Self> {
+    /// Ouvre PostgreSQL (données et graphe de parenté) et Redis (cache,
+    /// sessions, compteurs).
+    pub async fn new(postgres_url: &str, redis_url: &str) -> Result<Self> {
         let postgres = PgPoolOptions::new()
             .max_connections(50)
             .connect(postgres_url)
             .await?;
 
-        let neo4j = Graph::new(neo4j_url, "", "").await?;
-
         let redis_client = redis::Client::open(redis_url)?;
         let redis = ConnectionManager::new(redis_client).await?;
 
-        Ok(Self {
-            postgres,
-            neo4j,
-            redis,
-        })
+        Ok(Self { postgres, redis })
     }
 }
 
@@ -106,7 +102,6 @@ impl PersonRepository {
 
         tx.commit().await?;
 
-        self.create_neo4j_node(&person.id).await?;
         self.invalidate_cache(&person.id).await?;
 
         Ok(person.id)
@@ -225,12 +220,6 @@ impl PersonRepository {
         }
 
         Ok(person)
-    }
-
-    async fn create_neo4j_node(&self, person_id: &PersonId) -> Result<()> {
-        let query = query("MERGE (:Person {id: $id})").param("id", person_id.0.to_string());
-        self.pool.neo4j.run(query).await?;
-        Ok(())
     }
 
     async fn invalidate_cache(&self, person_id: &PersonId) -> Result<()> {
@@ -416,7 +405,6 @@ impl FamilyRepository {
 
         tx.commit().await?;
 
-        self.sync_children_edges(&draft.children).await?;
 
         self.find_by_id(draft.id)
             .await?
@@ -441,15 +429,9 @@ impl FamilyRepository {
         let notes_field = notes;
         let public_field = public;
 
-        let Some(existing) = self.find_by_id(id).await? else {
+        if self.find_by_id(id).await?.is_none() {
             return Ok(None);
-        };
-        let parents_changed = father_field.is_some() || mother_field.is_some();
-        let to_resync = children_to_resync(
-            &existing.children,
-            children.as_deref(),
-            parents_changed,
-        );
+        }
 
         let mut tx = self.pool.postgres.begin().await?;
 
@@ -467,10 +449,7 @@ impl FamilyRepository {
             self.replace_children(&mut tx, id, &children).await?;
         }
 
-        // Neo4j n'est écrit qu'une fois PostgreSQL validé.
         tx.commit().await?;
-
-        self.sync_children_edges(&to_resync).await?;
 
         self.find_by_id(id).await
     }
@@ -665,43 +644,10 @@ impl FamilyRepository {
             .bind(child.0)
             .bind(order as i32)
             .execute(&mut **tx)
-            .await?;
+            .await
+            .map_err(friendly_error)?;
         }
         Ok(())
-    }
-
-    /// Resynchronise dans Neo4j les liens `CHILD_OF` des enfants donnés à
-    /// partir de PostgreSQL (source de vérité) : crée les liens manquants et
-    /// supprime ceux qu'aucune famille ne justifie plus (enfant retiré,
-    /// parent remplacé ou effacé).
-    async fn sync_children_edges(&self, children: &[PersonId]) -> Result<()> {
-        for child in children {
-            let parents = self.parents_in_postgres(*child).await?;
-            sync_child_parent_edges(&self.pool.neo4j, *child, &parents).await?;
-        }
-        Ok(())
-    }
-
-    /// Parents d'une personne d'après toutes les familles où elle figure
-    /// comme enfant.
-    async fn parents_in_postgres(&self, child: PersonId) -> Result<Vec<PersonId>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT DISTINCT p.parent_id
-            FROM family_children fc
-            JOIN families f ON f.id = fc.family_id
-            CROSS JOIN LATERAL (VALUES (f.father_id), (f.mother_id)) AS p(parent_id)
-            WHERE fc.child_id = $1 AND p.parent_id IS NOT NULL
-            "#,
-        )
-        .bind(child.0)
-        .fetch_all(&self.pool.postgres)
-        .await?;
-
-        Ok(rows
-            .into_iter()
-            .map(|row| PersonId(row.get::<Uuid, _>("parent_id")))
-            .collect())
     }
 
     async fn fetch_children(&self, family_id: FamilyId) -> Result<Vec<PersonId>> {
@@ -825,63 +771,14 @@ fn family_update_query(
     Some(builder)
 }
 
-/// Enfants dont les liens de parenté doivent être resynchronisés après une
-/// modification de famille : anciens et nouveaux enfants si la liste change
-/// (un enfant retiré doit perdre ses liens), tous les enfants actuels si un
-/// parent change. Sans doublon, dans l'ordre de première apparition.
-fn children_to_resync(
-    existing: &[PersonId],
-    new_children: Option<&[PersonId]>,
-    parents_changed: bool,
-) -> Vec<PersonId> {
-    let mut result: Vec<PersonId> = Vec::new();
-    let mut push_all = |ids: &[PersonId]| {
-        for id in ids {
-            if !result.contains(id) {
-                result.push(*id);
-            }
+/// Traduit les violations de contraintes connues en messages lisibles.
+fn friendly_error(err: sqlx::Error) -> anyhow::Error {
+    if let sqlx::Error::Database(db) = &err {
+        if db.constraint() == Some("family_children_one_family") {
+            return anyhow!("Cette personne a déjà une famille de parents");
         }
-    };
-    if new_children.is_some() || parents_changed {
-        push_all(existing);
     }
-    if let Some(new_children) = new_children {
-        push_all(new_children);
-    }
-    result
-}
-
-/// Aligne les liens `CHILD_OF` sortants de `child` sur la liste `parents` :
-/// supprime les liens vers d'autres personnes, crée ceux qui manquent.
-pub async fn sync_child_parent_edges(
-    graph: &Graph,
-    child: PersonId,
-    parents: &[PersonId],
-) -> Result<()> {
-    let parent_ids: Vec<String> = parents.iter().map(|p| p.0.to_string()).collect();
-    graph
-        .run(
-            query(
-                "MATCH (c:Person {id: $child})-[r:CHILD_OF]->(p:Person)
-                 WHERE NOT p.id IN $parents
-                 DELETE r",
-            )
-            .param("child", child.0.to_string())
-            .param("parents", parent_ids.clone()),
-        )
-        .await?;
-    graph
-        .run(
-            query(
-                "UNWIND $parents AS pid
-                 MATCH (c:Person {id: $child}), (p:Person {id: pid})
-                 MERGE (c)-[:CHILD_OF]->(p)",
-            )
-            .param("child", child.0.to_string())
-            .param("parents", parent_ids),
-        )
-        .await?;
-    Ok(())
+    err.into()
 }
 
 fn row_to_family(row: &sqlx::postgres::PgRow, children: Vec<PersonId>) -> Family {
@@ -907,46 +804,6 @@ fn row_to_family(row: &sqlx::postgres::PgRow, children: Vec<PersonId>) -> Family
 mod tests {
     use super::*;
 
-    fn ids(n: usize) -> Vec<PersonId> {
-        (0..n).map(|_| PersonId(Uuid::new_v4())).collect()
-    }
-
-    #[test]
-    fn rien_a_resynchroniser_si_seules_les_notes_changent() {
-        let existing = ids(2);
-        assert!(children_to_resync(&existing, None, false).is_empty());
-    }
-
-    /// `addFamilyChild` : anciens enfants + nouvel enfant.
-    #[test]
-    fn ajout_d_enfant() {
-        let existing = ids(2);
-        let mut new = existing.clone();
-        let added = PersonId(Uuid::new_v4());
-        new.push(added);
-        assert_eq!(
-            children_to_resync(&existing, Some(&new), false),
-            vec![existing[0], existing[1], added]
-        );
-    }
-
-    /// `removeFamilyChild` : l'enfant retiré doit être resynchronisé pour
-    /// perdre ses liens vers les parents de la famille.
-    #[test]
-    fn retrait_d_enfant() {
-        let existing = ids(3);
-        let new = vec![existing[0], existing[2]];
-        let resync = children_to_resync(&existing, Some(&new), false);
-        assert!(resync.contains(&existing[1]));
-        assert_eq!(resync.len(), 3);
-    }
-
-    /// Changement de parent : tous les enfants actuels sont concernés.
-    #[test]
-    fn changement_de_parent() {
-        let existing = ids(2);
-        assert_eq!(children_to_resync(&existing, None, true), existing);
-    }
     fn no_person_changes() -> PersonUpdate {
         PersonUpdate {
             first_name: None,

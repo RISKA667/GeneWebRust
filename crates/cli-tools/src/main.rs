@@ -77,7 +77,6 @@ async fn seed_person(first_name: &str, surname: &str) -> Result<()> {
 async fn connect() -> Result<DatabasePool> {
     DatabasePool::new(
         &env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://localhost/geneweb".into()),
-        &env::var("NEO4J_URL").unwrap_or_else(|_| "neo4j://localhost:7687".into()),
         &env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1/".into()),
     )
     .await
