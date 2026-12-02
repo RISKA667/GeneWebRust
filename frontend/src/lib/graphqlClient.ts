@@ -35,6 +35,9 @@ export async function graphqlRequest<TData, TVariables extends Variables = Varia
 
   const response = await fetch(endpoint, {
     method: "POST",
+    // Envoie le cookie de session, y compris si l'API est sur une autre
+    // origine autorisée (CORS_ALLOWED_ORIGINS côté serveur).
+    credentials: "include",
     headers: {
       "Content-Type": "application/json",
     },

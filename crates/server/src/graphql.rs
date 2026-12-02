@@ -1,0 +1,813 @@
+//! Schéma GraphQL : requêtes, mutations, règles d'accès et limites de coût.
+//!
+//! - Lecture : un visiteur anonyme ne voit que les fiches publiques ; une
+//!   fiche privée se comporte comme inexistante (`null`, absente des listes).
+//! - Écriture : toute mutation exige un wizard autorisé à écrire ; l'auteur
+//!   enregistré (`updated_by`) est celui de la session, jamais une valeur
+//!   fournie par le client.
+//! - Coût : profondeur et complexité bornées, coût élevé déclaré pour les
+//!   champs qui interrogent le graphe.
+
+use async_graphql::{
+    Context, EmptySubscription, Enum, ErrorExtensions, InputObject, MaybeUndefined, Object,
+    Schema, SchemaBuilder, SimpleObject, ID,
+};
+use auth::{AccessError, Viewer};
+use chrono::{NaiveDate, Utc};
+use database::{
+    DatabasePool, FamilyChanges, FamilyDraft, FamilyEventNew, FamilyEventRecord, FamilyRepository,
+    PersonRepository, PersonUpdate,
+};
+use genealogy_core::consanguinity::ConsanguinityCalculator;
+use genealogy_types::{Family, FamilyId, Person, PersonId, Sex, WizardId};
+use uuid::Uuid;
+
+use crate::config::Config;
+
+pub type GenealogySchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
+
+/// Schéma avec ses limites, sans données : `main` y ajoute la base, les
+/// tests l'utilisent tel quel.
+pub fn schema_builder(config: &Config) -> SchemaBuilder<QueryRoot, MutationRoot, EmptySubscription> {
+    Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+        .limit_depth(config.graphql_max_depth)
+        .limit_complexity(config.graphql_max_complexity)
+}
+
+static ANONYMOUS: Viewer = Viewer::Anonymous;
+
+/// Auteur de la requête. En l'absence d'information, anonyme.
+fn viewer<'a>(ctx: &Context<'a>) -> &'a Viewer {
+    ctx.data_opt::<Viewer>().unwrap_or(&ANONYMOUS)
+}
+
+fn access_error(err: AccessError) -> async_graphql::Error {
+    async_graphql::Error::new(err.message()).extend_with(|_, ext| ext.set("code", err.code()))
+}
+
+/// Exige un wizard autorisé à écrire et renvoie son identifiant.
+fn require_writer(ctx: &Context<'_>) -> async_graphql::Result<WizardId> {
+    viewer(ctx).require_writer().map_err(access_error)
+}
+
+/// Charge une personne si elle est visible par l'auteur de la requête.
+async fn visible_person(
+    repo: &PersonRepository,
+    viewer: &Viewer,
+    id: PersonId,
+) -> async_graphql::Result<Option<Person>> {
+    Ok(repo
+        .find_by_id(id)
+        .await?
+        .filter(|person| viewer.can_see(person.public)))
+}
+
+fn not_found() -> async_graphql::Error {
+    async_graphql::Error::new("Personne introuvable")
+}
+
+/// Nombre maximal de générations accepté par la requête `ancestors`.
+const MAX_ANCESTOR_GENERATIONS: u32 = 30;
+
+/// Construit la requête Cypher des ascendants. Neo4j n'accepte pas de
+/// paramètre dans les bornes d'un chemin de longueur variable : la borne est
+/// donc validée puis insérée dans le texte de la requête.
+fn ancestors_cypher(generations: u32) -> Result<String, String> {
+    if !(1..=MAX_ANCESTOR_GENERATIONS).contains(&generations) {
+        return Err(format!(
+            "`generations` doit être compris entre 1 et {MAX_ANCESTOR_GENERATIONS} (reçu : {generations})"
+        ));
+    }
+    Ok(format!(
+        "MATCH (p:Person {{id: $id}})-[:CHILD_OF*1..{generations}]->(ancestor:Person) \
+         RETURN DISTINCT ancestor.id AS id"
+    ))
+}
+
+pub struct QueryRoot;
+
+#[Object]
+impl QueryRoot {
+    async fn person(&self, ctx: &Context<'_>, id: ID) -> async_graphql::Result<Option<PersonPayload>> {
+        let viewer = viewer(ctx);
+        let repo = PersonRepository::new(ctx.data::<DatabasePool>()?.clone());
+        Ok(visible_person(&repo, viewer, PersonId(parse_uuid(&id)?))
+            .await?
+            .map(|person| PersonPayload::for_viewer(person, viewer)))
+    }
+
+    #[graphql(complexity = "10 + 50 * child_complexity")]
+    async fn search_persons(
+        &self,
+        ctx: &Context<'_>,
+        surname: String,
+        first_name: String,
+    ) -> async_graphql::Result<Vec<PersonPayload>> {
+        let viewer = viewer(ctx);
+        let repo = PersonRepository::new(ctx.data::<DatabasePool>()?.clone());
+        let persons = repo
+            .search_by_name(&surname, &first_name, viewer.can_read_private())
+            .await?;
+        Ok(persons
+            .into_iter()
+            .map(|person| PersonPayload::for_viewer(person, viewer))
+            .collect())
+    }
+
+    /// Ascendants visibles. Une fiche privée n'est pas listée pour un
+    /// visiteur anonyme, et ne bloque pas la remontée au-delà d'elle.
+    #[graphql(complexity = "10 + (generations as usize).saturating_mul(5).saturating_mul(child_complexity)")]
+    async fn ancestors(
+        &self,
+        ctx: &Context<'_>,
+        person_id: ID,
+        generations: u32,
+    ) -> async_graphql::Result<Vec<PersonPayload>> {
+        let viewer = viewer(ctx);
+        let db = ctx.data::<DatabasePool>()?.clone();
+        let uuid = parse_uuid(&person_id)?;
+        let cypher = ancestors_cypher(generations).map_err(async_graphql::Error::new)?;
+        let repo = PersonRepository::new(db.clone());
+        if visible_person(&repo, viewer, PersonId(uuid)).await?.is_none() {
+            return Err(not_found());
+        }
+
+        let query = neo4rs::query(&cypher).param("id", uuid.to_string());
+        let mut result = db.neo4j.execute(query).await?;
+        let mut ids = Vec::new();
+        while let Some(row) = result.next().await? {
+            let id: String = row.get("id")?;
+            ids.push(Uuid::parse_str(&id)?);
+        }
+
+        let mut ancestors = Vec::new();
+        for id in ids {
+            if let Some(person) = visible_person(&repo, viewer, PersonId(id)).await? {
+                ancestors.push(PersonPayload::for_viewer(person, viewer));
+            }
+        }
+        Ok(ancestors)
+    }
+
+    #[graphql(complexity = 200)]
+    async fn consanguinity(&self, ctx: &Context<'_>, person_id: ID) -> async_graphql::Result<f64> {
+        let viewer = viewer(ctx);
+        let db = ctx.data::<DatabasePool>()?.clone();
+        let id = PersonId(parse_uuid(&person_id)?);
+        let repo = PersonRepository::new(db.clone());
+        if visible_person(&repo, viewer, id).await?.is_none() {
+            return Err(not_found());
+        }
+        let mut calculator = ConsanguinityCalculator::new(db);
+        Ok(calculator.calculate(id).await?)
+    }
+
+    /// Distance de parenté entre deux fiches visibles, par les seuls liens
+    /// `CHILD_OF` et dans la limite de `MAX_RELATIONSHIP_DISTANCE`.
+    #[graphql(complexity = "100 + child_complexity")]
+    async fn calculate_relationship(
+        &self,
+        ctx: &Context<'_>,
+        person1_id: ID,
+        person2_id: ID,
+    ) -> async_graphql::Result<Option<RelationshipPayload>> {
+        let viewer = viewer(ctx);
+        let uuid1 = parse_uuid(&person1_id)?;
+        let uuid2 = parse_uuid(&person2_id)?;
+        let db = ctx.data::<DatabasePool>()?.clone();
+        let repo = PersonRepository::new(db.clone());
+        for id in [uuid1, uuid2] {
+            if visible_person(&repo, viewer, PersonId(id)).await?.is_none() {
+                return Err(not_found());
+            }
+        }
+        let query = neo4rs::query(&relationship_cypher())
+            .param("id1", uuid1.to_string())
+            .param("id2", uuid2.to_string());
+
+        let mut result = db.neo4j.execute(query).await?;
+        if let Some(row) = result.next().await? {
+            let distance: i64 = row.get("distance")?;
+            Ok(Some(RelationshipPayload {
+                person1: person1_id,
+                person2: person2_id,
+                degree: distance as u32,
+                description: format_relationship(distance as u32),
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// Longueur maximale d'un chemin de parenté recherché.
+pub const MAX_RELATIONSHIP_DISTANCE: u32 = 40;
+
+fn relationship_cypher() -> String {
+    format!(
+        "MATCH path = shortestPath((p1:Person {{id: $id1}})-[:CHILD_OF*..{MAX_RELATIONSHIP_DISTANCE}]-(p2:Person {{id: $id2}})) \
+         RETURN length(path) AS distance"
+    )
+}
+
+pub struct MutationRoot;
+
+#[Object]
+impl MutationRoot {
+    async fn create_person(
+        &self,
+        ctx: &Context<'_>,
+        input: CreatePersonInput,
+    ) -> async_graphql::Result<PersonPayload> {
+        let writer = require_writer(ctx)?;
+        let db = ctx.data::<DatabasePool>()?.clone();
+        let repo = PersonRepository::new(db.clone());
+        let now = Utc::now().naive_utc();
+        let CreatePersonInput {
+            first_name,
+            surname,
+            surname_prefix,
+            nicknames,
+            sex,
+            notes,
+        } = input;
+        let updated_by = Some(writer);
+        let person = Person {
+            id: PersonId(Uuid::new_v4()),
+            first_name,
+            surname,
+            surname_prefix,
+            nicknames: nicknames.unwrap_or_default(),
+            sex: sex.into(),
+            birth: None,
+            death: None,
+            other_events: Vec::new(),
+            occupation: Vec::new(),
+            titles: Vec::new(),
+            notes,
+            sources: Vec::new(),
+            images: Vec::new(),
+            public: true,
+            created_at: now,
+            updated_at: now,
+            updated_by,
+        };
+
+        repo.create(&person).await?;
+        Ok(person.into())
+    }
+
+    async fn update_person(
+        &self,
+        ctx: &Context<'_>,
+        id: ID,
+        input: UpdatePersonInput,
+    ) -> async_graphql::Result<PersonPayload> {
+        let writer = require_writer(ctx)?;
+        let db = ctx.data::<DatabasePool>()?.clone();
+        let repo = PersonRepository::new(db);
+        let UpdatePersonInput {
+            first_name,
+            surname,
+            surname_prefix,
+            sex,
+            notes,
+            public,
+        } = input;
+        let updates = PersonUpdate {
+            first_name,
+            surname,
+            surname_prefix: surname_prefix.into(),
+            sex: sex.map(Into::into),
+            notes: notes.into(),
+            public,
+            updated_by: Some(writer),
+        };
+
+        let updated = repo
+            .update(PersonId(parse_uuid(&id)?), updates)
+            .await?
+            .ok_or_else(|| async_graphql::Error::new("Personne introuvable"))?;
+
+        Ok(updated.into())
+    }
+
+    async fn set_person_privacy(
+        &self,
+        ctx: &Context<'_>,
+        id: ID,
+        public: bool,
+    ) -> async_graphql::Result<PersonPayload> {
+        let writer = require_writer(ctx)?;
+        let db = ctx.data::<DatabasePool>()?.clone();
+        let repo = PersonRepository::new(db);
+        let updated = repo
+            .update(
+                PersonId(parse_uuid(&id)?),
+                PersonUpdate {
+                    first_name: None,
+                    surname: None,
+                    surname_prefix: None,
+                    sex: None,
+                    notes: None,
+                    public: Some(public),
+                    updated_by: Some(writer),
+                },
+            )
+            .await?
+            .ok_or_else(|| async_graphql::Error::new("Personne introuvable"))?;
+        Ok(updated.into())
+    }
+
+    async fn create_family(
+        &self,
+        ctx: &Context<'_>,
+        input: CreateFamilyInput,
+    ) -> async_graphql::Result<FamilyPayload> {
+        let _writer = require_writer(ctx)?;
+        let db = ctx.data::<DatabasePool>()?.clone();
+        let repo = FamilyRepository::new(db);
+        let children = ids_to_person_ids(input.child_ids)?;
+        let family = repo
+            .create(FamilyDraft {
+                id: FamilyId(Uuid::new_v4()),
+                father_id: parse_optional_person_id(input.father_id)?,
+                mother_id: parse_optional_person_id(input.mother_id)?,
+                children,
+                notes: input.notes,
+                public: input.public.unwrap_or(true),
+            })
+            .await?;
+        Ok(family.into())
+    }
+
+    async fn update_family(
+        &self,
+        ctx: &Context<'_>,
+        id: ID,
+        input: UpdateFamilyInput,
+    ) -> async_graphql::Result<FamilyPayload> {
+        let _writer = require_writer(ctx)?;
+        let db = ctx.data::<DatabasePool>()?.clone();
+        let repo = FamilyRepository::new(db);
+        let child_ids = match input.child_ids {
+            Some(ids) => Some(ids_to_person_ids(ids)?),
+            None => None,
+        };
+        let updated = repo
+            .update(
+                FamilyId(parse_uuid(&id)?),
+                FamilyChanges {
+                    father_id: parse_nullable_person_id(input.father_id.into())?,
+                    mother_id: parse_nullable_person_id(input.mother_id.into())?,
+                    children: child_ids,
+                    notes: input.notes.into(),
+                    public: input.public,
+                },
+            )
+            .await?;
+
+        match updated {
+            Some(family) => Ok(family.into()),
+            None => Err(async_graphql::Error::new("Famille introuvable")),
+        }
+    }
+
+    async fn add_family_child(
+        &self,
+        ctx: &Context<'_>,
+        family_id: ID,
+        child_id: ID,
+    ) -> async_graphql::Result<FamilyPayload> {
+        let _writer = require_writer(ctx)?;
+        let db = ctx.data::<DatabasePool>()?.clone();
+        let repo = FamilyRepository::new(db);
+        let family = repo
+            .append_child(
+                FamilyId(parse_uuid(&family_id)?),
+                PersonId(parse_uuid(&child_id)?),
+            )
+            .await?;
+        Ok(family.into())
+    }
+
+    async fn remove_family_child(
+        &self,
+        ctx: &Context<'_>,
+        family_id: ID,
+        child_id: ID,
+    ) -> async_graphql::Result<FamilyPayload> {
+        let _writer = require_writer(ctx)?;
+        let db = ctx.data::<DatabasePool>()?.clone();
+        let repo = FamilyRepository::new(db);
+        let family = repo
+            .remove_child(
+                FamilyId(parse_uuid(&family_id)?),
+                PersonId(parse_uuid(&child_id)?),
+            )
+            .await?;
+        Ok(family.into())
+    }
+
+    async fn set_family_privacy(
+        &self,
+        ctx: &Context<'_>,
+        family_id: ID,
+        public: bool,
+    ) -> async_graphql::Result<FamilyPayload> {
+        let _writer = require_writer(ctx)?;
+        let db = ctx.data::<DatabasePool>()?.clone();
+        let repo = FamilyRepository::new(db);
+        let family = repo
+            .set_privacy(FamilyId(parse_uuid(&family_id)?), public)
+            .await?;
+        Ok(family.into())
+    }
+
+    async fn add_family_event(
+        &self,
+        ctx: &Context<'_>,
+        family_id: ID,
+        event: FamilyEventInput,
+    ) -> async_graphql::Result<FamilyEventPayload> {
+        let _writer = require_writer(ctx)?;
+        let db = ctx.data::<DatabasePool>()?.clone();
+        let repo = FamilyRepository::new(db);
+        let record = repo
+            .add_event(FamilyEventNew {
+                family_id: FamilyId(parse_uuid(&family_id)?),
+                event_type: event.event_type,
+                date: parse_optional_date(event.date)?,
+                notes: event.notes,
+            })
+            .await?;
+        Ok(record.into())
+    }
+}
+
+#[derive(InputObject)]
+struct CreatePersonInput {
+    first_name: String,
+    surname: String,
+    surname_prefix: Option<String>,
+    nicknames: Option<Vec<String>>,
+    sex: SexGql,
+    notes: Option<String>,
+}
+
+/// Les champs effaçables utilisent `MaybeUndefined` : avec `Option<Option<T>>`,
+/// async-graphql confond `null` et champ absent, et il était impossible
+/// d'effacer une valeur.
+#[derive(InputObject)]
+struct UpdatePersonInput {
+    first_name: Option<String>,
+    surname: Option<String>,
+    surname_prefix: MaybeUndefined<String>,
+    sex: Option<SexGql>,
+    notes: MaybeUndefined<String>,
+    public: Option<bool>,
+}
+
+#[derive(InputObject)]
+struct CreateFamilyInput {
+    father_id: Option<ID>,
+    mother_id: Option<ID>,
+    child_ids: Vec<ID>,
+    notes: Option<String>,
+    public: Option<bool>,
+}
+
+#[derive(InputObject)]
+struct UpdateFamilyInput {
+    father_id: MaybeUndefined<ID>,
+    mother_id: MaybeUndefined<ID>,
+    child_ids: Option<Vec<ID>>,
+    notes: MaybeUndefined<String>,
+    public: Option<bool>,
+}
+
+#[derive(InputObject)]
+struct FamilyEventInput {
+    event_type: String,
+    date: Option<String>,
+    notes: Option<String>,
+}
+
+#[derive(SimpleObject)]
+struct RelationshipPayload {
+    person1: ID,
+    person2: ID,
+    degree: u32,
+    description: String,
+}
+
+fn format_relationship(degree: u32) -> String {
+    match degree {
+        0 => "Même personne".into(),
+        1 => "Lien parent/enfant".into(),
+        2 => "Fratrie ou grand-parent".into(),
+        3 => "Oncle/Tante ou arrière-grand-parent".into(),
+        n => format!("Relation au {}e degré", n),
+    }
+}
+
+#[derive(Clone, SimpleObject)]
+struct PersonPayload {
+    id: ID,
+    first_name: String,
+    surname: String,
+    surname_prefix: Option<String>,
+    nicknames: Vec<String>,
+    sex: SexGql,
+    public: bool,
+    notes: Option<String>,
+    updated_by: Option<ID>,
+}
+
+impl PersonPayload {
+    /// L'identifiant du wizard auteur de la dernière modification n'est
+    /// exposé qu'aux wizards habilités à lire les fiches privées.
+    fn for_viewer(person: Person, viewer: &Viewer) -> Self {
+        let mut payload = Self::from(person);
+        if !viewer.can_read_private() {
+            payload.updated_by = None;
+        }
+        payload
+    }
+}
+
+impl From<Person> for PersonPayload {
+    fn from(person: Person) -> Self {
+        Self {
+            id: ID::from(person.id.0.to_string()),
+            first_name: person.first_name,
+            surname: person.surname,
+            surname_prefix: person.surname_prefix,
+            nicknames: person.nicknames,
+            sex: person.sex.into(),
+            public: person.public,
+            notes: person.notes,
+            updated_by: person.updated_by.map(|wizard| ID::from(wizard.0.to_string())),
+        }
+    }
+}
+
+#[derive(Clone, SimpleObject)]
+struct FamilyEventPayload {
+    id: ID,
+    family_id: ID,
+    event_type: String,
+    date: Option<String>,
+    notes: Option<String>,
+}
+
+impl From<FamilyEventRecord> for FamilyEventPayload {
+    fn from(record: FamilyEventRecord) -> Self {
+        Self {
+            id: ID::from(record.id.to_string()),
+            family_id: ID::from(record.family_id.0.to_string()),
+            event_type: record.event_type,
+            date: record.date.map(|d| d.to_string()),
+            notes: record.notes,
+        }
+    }
+}
+
+#[derive(Clone, SimpleObject)]
+struct FamilyPayload {
+    id: ID,
+    father_id: Option<ID>,
+    mother_id: Option<ID>,
+    child_ids: Vec<ID>,
+    public: bool,
+    notes: Option<String>,
+}
+
+impl From<Family> for FamilyPayload {
+    fn from(family: Family) -> Self {
+        Self {
+            id: ID::from(family.id.0.to_string()),
+            father_id: family.father.map(|id| ID::from(id.0.to_string())),
+            mother_id: family.mother.map(|id| ID::from(id.0.to_string())),
+            child_ids: family
+                .children
+                .into_iter()
+                .map(|child| ID::from(child.0.to_string()))
+                .collect(),
+            public: family.public,
+            notes: family.notes,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Enum, Eq, PartialEq)]
+enum SexGql {
+    Male,
+    Female,
+    Unknown,
+}
+
+impl From<Sex> for SexGql {
+    fn from(value: Sex) -> Self {
+        match value {
+            Sex::Male => SexGql::Male,
+            Sex::Female => SexGql::Female,
+            Sex::Unknown => SexGql::Unknown,
+        }
+    }
+}
+
+impl From<SexGql> for Sex {
+    fn from(value: SexGql) -> Self {
+        match value {
+            SexGql::Male => Sex::Male,
+            SexGql::Female => Sex::Female,
+            SexGql::Unknown => Sex::Unknown,
+        }
+    }
+}
+
+fn parse_optional_person_id(value: Option<ID>) -> async_graphql::Result<Option<PersonId>> {
+    match value {
+        Some(id) => parse_uuid(&id).map(|uuid| Some(PersonId(uuid))),
+        None => Ok(None),
+    }
+}
+
+fn parse_nullable_person_id(
+    value: Option<Option<ID>>,
+) -> async_graphql::Result<Option<Option<PersonId>>> {
+    match value {
+        Some(Some(id)) => parse_uuid(&id).map(|uuid| Some(Some(PersonId(uuid)))),
+        Some(None) => Ok(Some(None)),
+        None => Ok(None),
+    }
+}
+
+fn ids_to_person_ids(ids: Vec<ID>) -> async_graphql::Result<Vec<PersonId>> {
+    ids.into_iter()
+        .map(|id| parse_uuid(&id).map(PersonId))
+        .collect()
+}
+
+fn parse_optional_date(value: Option<String>) -> async_graphql::Result<Option<NaiveDate>> {
+    match value {
+        Some(raw) => NaiveDate::parse_from_str(&raw, "%Y-%m-%d")
+            .map(Some)
+            .map_err(|err| async_graphql::Error::new(format!("Date invalide: {err}"))),
+        None => Ok(None),
+    }
+}
+
+fn parse_uuid(id: &ID) -> async_graphql::Result<Uuid> {
+    Uuid::parse_str(id.as_str()).map_err(|err| async_graphql::Error::new(err.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn borne_de_generations_inseree_dans_la_requete() {
+        let cypher = ancestors_cypher(4).unwrap();
+        assert!(cypher.contains("[:CHILD_OF*1..4]"), "{cypher}");
+        assert!(!cypher.contains("$gen"));
+        assert!(cypher.contains("$id"));
+    }
+
+    #[test]
+    fn borne_de_generations_validee() {
+        assert!(ancestors_cypher(0).is_err());
+        assert!(ancestors_cypher(MAX_ANCESTOR_GENERATIONS).is_ok());
+        assert!(ancestors_cypher(MAX_ANCESTOR_GENERATIONS + 1).is_err());
+        assert!(ancestors_cypher(u32::MAX).is_err());
+    }
+
+    use auth::WizardIdentity;
+    use genealogy_types::Permission;
+
+    fn schema() -> GenealogySchema {
+        schema_builder(&Config::default()).finish()
+    }
+
+    fn wizard(is_admin: bool, permissions: Vec<Permission>) -> Viewer {
+        Viewer::Wizard(WizardIdentity {
+            id: WizardId(Uuid::new_v4()),
+            username: "test".into(),
+            is_admin,
+            permissions,
+        })
+    }
+
+    async fn run(query: &str, viewer: Option<Viewer>) -> async_graphql::Response {
+        let mut request = async_graphql::Request::new(query);
+        if let Some(viewer) = viewer {
+            request = request.data(viewer);
+        }
+        schema().execute(request).await
+    }
+
+    fn error_code(response: &async_graphql::Response) -> Option<String> {
+        let ext = response.errors.first()?.extensions.as_ref()?;
+        match ext.get("code")? {
+            async_graphql::Value::String(code) => Some(code.clone()),
+            _ => None,
+        }
+    }
+
+    const CREATE: &str =
+        r#"mutation { createPerson(input: {firstName: "A", surname: "B", sex: MALE}) { id } }"#;
+
+    #[tokio::test]
+    async fn mutation_anonyme_refusee() {
+        // Sans Viewer dans le contexte (cas par défaut) comme avec un anonyme.
+        assert_eq!(error_code(&run(CREATE, None).await).as_deref(), Some("UNAUTHENTICATED"));
+        assert_eq!(
+            error_code(&run(CREATE, Some(Viewer::Anonymous)).await).as_deref(),
+            Some("UNAUTHENTICATED")
+        );
+    }
+
+    #[tokio::test]
+    async fn mutation_en_lecture_seule_refusee() {
+        let response = run(CREATE, Some(wizard(false, vec![Permission::ReadAll]))).await;
+        assert_eq!(error_code(&response).as_deref(), Some("FORBIDDEN"));
+    }
+
+    #[tokio::test]
+    async fn toutes_les_mutations_sont_protegees() {
+        let id = Uuid::new_v4();
+        for mutation in [
+            format!(r#"mutation {{ updatePerson(id: "{id}", input: {{firstName: "x"}}) {{ id }} }}"#),
+            format!(r#"mutation {{ setPersonPrivacy(id: "{id}", public: false) {{ id }} }}"#),
+            r#"mutation { createFamily(input: {childIds: []}) { id } }"#.to_string(),
+            format!(r#"mutation {{ updateFamily(id: "{id}", input: {{public: false}}) {{ id }} }}"#),
+            format!(r#"mutation {{ addFamilyChild(familyId: "{id}", childId: "{id}") {{ id }} }}"#),
+            format!(r#"mutation {{ removeFamilyChild(familyId: "{id}", childId: "{id}") {{ id }} }}"#),
+            format!(r#"mutation {{ setFamilyPrivacy(familyId: "{id}", public: false) {{ id }} }}"#),
+            format!(r#"mutation {{ addFamilyEvent(familyId: "{id}", event: {{eventType: "x"}}) {{ id }} }}"#),
+        ] {
+            let response = run(&mutation, None).await;
+            assert_eq!(
+                error_code(&response).as_deref(),
+                Some("UNAUTHENTICATED"),
+                "{mutation}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wizard_id_n_est_plus_accepte_du_client() {
+        let response = run(
+            r#"mutation { setPersonPrivacy(id: "x", public: false, wizardId: "y") { id } }"#,
+            Some(wizard(true, vec![])),
+        )
+        .await;
+        assert!(response.errors[0].message.contains("wizardId"), "{:?}", response.errors);
+    }
+
+    fn is_limit_error(response: &async_graphql::Response) -> bool {
+        response.errors.iter().any(|e| {
+            e.message.contains("too complex") || e.message.contains("nested too deep")
+        })
+    }
+
+    #[tokio::test]
+    async fn requete_trop_profonde_refusee() {
+        // Profondeur 12 (> 10).
+        let deep = "{ __schema { types { fields { type { ofType { ofType { ofType { ofType { ofType { ofType { ofType { name } } } } } } } } } } } }";
+        let response = run(deep, None).await;
+        assert!(is_limit_error(&response), "{:?}", response.errors);
+        // Profondeur 10 : acceptée.
+        let ok = "{ __schema { types { fields { type { ofType { ofType { ofType { ofType { ofType { name } } } } } } } } } }";
+        assert!(run(ok, None).await.errors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn calculs_couteux_en_rafale_refuses() {
+        let id = Uuid::new_v4();
+        let many: String = (0..6)
+            .map(|i| format!(r#"c{i}: consanguinity(personId: "{id}") "#))
+            .collect();
+        assert!(is_limit_error(&run(&format!("{{ {many} }}"), None).await));
+
+        let deep_ancestors = format!(
+            r#"{{ ancestors(personId: "{id}", generations: 30) {{ id firstName surname surnamePrefix nicknames sex public notes updatedBy }} }}"#
+        );
+        assert!(is_limit_error(&run(&deep_ancestors, None).await));
+    }
+
+    #[tokio::test]
+    async fn requete_de_la_fiche_du_frontend_acceptee() {
+        // Requête envoyée par PersonDetails (12 générations, maximum de l'UI) :
+        // elle doit passer les limites (elle échoue ensuite faute de base).
+        let id = Uuid::new_v4();
+        let query = format!(
+            r#"{{ person(id: "{id}") {{ id firstName surname surnamePrefix nicknames notes public sex }}
+                ancestors(personId: "{id}", generations: 12) {{ id firstName surname }}
+                consanguinity(personId: "{id}") }}"#
+        );
+        let response = run(&query, None).await;
+        assert!(!is_limit_error(&response), "{:?}", response.errors);
+    }
+}

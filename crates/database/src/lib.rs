@@ -7,6 +7,10 @@ use sqlx::{postgres::PgPoolOptions, PgPool, Row, Transaction, QueryBuilder, Post
 use chrono::{NaiveDate, NaiveDateTime};
 use uuid::Uuid;
 
+pub mod auth_store;
+
+pub use auth_store::{RateCounter, SessionStore, WizardRecord, WizardRepository};
+
 type PgTx<'a> = Transaction<'a, Postgres>;
 
 /// Pools partagés pour l'ensemble de l'application.
@@ -123,18 +127,32 @@ impl PersonRepository {
         Ok(person)
     }
 
-    pub async fn search_by_name(&self, surname: &str, first_name: &str) -> Result<Vec<Person>> {
+    /// Recherche par nom (50 résultats au plus). Les fiches privées ne sont
+    /// renvoyées que si `include_private` est vrai : le filtre est appliqué
+    /// dans la requête, pas après coup.
+    pub async fn search_by_name(
+        &self,
+        surname: &str,
+        first_name: &str,
+        include_private: bool,
+    ) -> Result<Vec<Person>> {
         let rows = sqlx::query(
             r#"
             SELECT id, first_name, surname, surname_prefix, sex, public, notes,
                    created_at, updated_at, updated_by
             FROM persons
-            WHERE (surname || ' ' || first_name) ILIKE $1
+            WHERE (surname || ' ' || first_name) ILIKE $1 ESCAPE '\'
+              AND (public OR $2)
             ORDER BY surname, first_name
             LIMIT 50
             "#,
         )
-        .bind(format!("%{} {}%", surname, first_name))
+        .bind(format!(
+            "%{} {}%",
+            escape_like(surname),
+            escape_like(first_name)
+        ))
+        .bind(include_private)
         .fetch_all(&self.pool.postgres)
         .await?;
 
@@ -260,6 +278,19 @@ fn row_to_person(row: &sqlx::postgres::PgRow) -> Person {
             .get::<Option<Uuid>, _>("updated_by")
             .map(WizardId),
     }
+}
+
+/// Neutralise les jokers `%` et `_` saisis par l'utilisateur dans un motif
+/// `ILIKE` (sinon « % » suffirait à lister toute la base).
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn parse_sex(input: &str) -> Sex {
@@ -872,5 +903,12 @@ mod tests {
     fn pas_de_requete_famille_si_seuls_les_enfants_changent() {
         let id = FamilyId(Uuid::new_v4());
         assert!(family_update_query(id, &None, &None, &None, None).is_none());
+    }
+
+    #[test]
+    fn jokers_like_neutralises() {
+        assert_eq!(escape_like("Dupont"), "Dupont");
+        assert_eq!(escape_like("%"), "\\%");
+        assert_eq!(escape_like("a_b\\c"), "a\\_b\\\\c");
     }
 }

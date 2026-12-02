@@ -30,6 +30,54 @@ textarea {
 
 header {
   margin-bottom: 2rem;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 1.5rem;
+}
+
+.login-panel {
+  background: white;
+  border-radius: 1rem;
+  padding: 1rem 1.25rem;
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: min(100%, 320px);
+}
+
+.login-panel p {
+  margin: 0;
+}
+
+.login-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  align-items: flex-end;
+}
+
+.login-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-weight: 600;
+  font-size: 0.9rem;
+  flex: 1 1 140px;
+}
+
+.login-fields input {
+  padding: 0.55rem 0.75rem;
+  border-radius: 0.6rem;
+  border: 1px solid #d1d5db;
+}
+
+.tag.role {
+  margin-left: 0.5rem;
+  background: #e0e7ff;
+  color: #3730a3;
 }
 
 .beta {
