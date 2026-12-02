@@ -32,7 +32,7 @@ Workspace Cargo (`Cargo.toml` racine) → 11 crates principales :
 
 ## 🗄️ Stockage & accès aux données
 
-- **PostgreSQL** : tables `persons`, `families`, `events`, `sources`, etc. Schéma initial dans `crates/database/migrations/001_initial_schema.sql`.  
+- **PostgreSQL** : tables `persons`, `families`, `events`, `places`, `sources`, etc. Migrations dans `crates/database/migrations/` : `001_initial_schema.sql`, puis `002_dated_events.sql` (dates partielles ou approximatives, une naissance et un décès par personne, un mariage par famille, lieux dédoublonnés, ordre des sources).
 - **Neo4j** : stockage des graphes de parenté (`PersonRepository::create_neo4j_node`).  
 - **Redis** (7.0 ou plus) : cache objet (`person:{uuid}`, TTL 1h), sessions des wizards et compteurs de limitation de débit.
 
@@ -57,13 +57,41 @@ Crate `server` :
 
 - Axum 0.8 + `tower-http` (CORS, délai maximal, taille de corps).
 - GraphQL via `async-graphql` 7.
-- Résolveurs exposés : `person`, `searchPersons`, `ancestors`, `pedigree` (arbre Sosa, 8 générations au plus), `family` (parents, unions, fratrie), `consanguinity`, `calculateRelationship`.
+- Résolveurs exposés : `person` (avec `birth` / `death`), `searchPersons`, `ancestors`, `pedigree` (arbre Sosa, 8 générations au plus), `family` (parents, unions avec `marriage`, fratrie), `consanguinity`, `calculateRelationship`.
 - Les types GraphQL (`PersonPayload`, `SexGql`, `RelationshipPayload`) encapsulent les entités métiers pour éviter de coupler `genealogy-types` à GraphQL.
 - REST de compat’ : `GET /api/persons/{id}`, `GET /api/search`.
 - Authentification : `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`.
 - POST `/api/graphql` accepte toutes les requêtes ; GET seulement les lectures (une mutation en GET est refusée). `/playground` expose l’UI Playground (désactivable).
 - Mutations disponibles : `createPerson`, `updatePerson`, `setPersonPrivacy`, `createFamily`, `updateFamily`,
-  `addFamilyChild`, `removeFamilyChild`, `setFamilyPrivacy`, `addFamilyEvent`.
+  `addFamilyChild`, `removeFamilyChild`, `setFamilyPrivacy`, `addFamilyEvent`, `setPersonEvent`, `clearPersonEvent`,
+  `setMarriage`, `clearMarriage`.
+
+### Naissances, mariages et décès
+
+Chaque personne expose `birth` et `death`, chaque union (`family { unions }`) son `marriage`, avec une date, un lieu, des notes et des sources. Les naissances et décès d’une liste de personnes sont chargés en une seule fois (DataLoader).
+
+```graphql
+mutation {
+  setPersonEvent(personId: "…", kind: BIRTH, input: {
+    date: "vers 1850"
+    place: "Lyon, Rhône"
+    sources: [{ title: "Registre paroissial", publicationInfo: "BMS 1850, f° 12", repository: "AD du Rhône" }]
+  }) { date { display phrase } place }
+}
+```
+
+La date se saisit en texte libre, en français :
+
+| Saisie | Affichage |
+| --- | --- |
+| `12/03/1850`, `1850-03-12`, `12 mars 1850` | 12 mars 1850 |
+| `03/1850`, `mars 1850` | mars 1850 |
+| `1850` | 1850 |
+| `vers 1850`, `~1850`, `env. 1850` | vers 1850 |
+| `avant 1900`, `<1900` / `après 1900`, `>1900` | avant 1900 / après 1900 |
+| `entre 1850 et 1852`, `1850..1852` | entre 1850 et 1852 |
+
+Une date impossible (31 février) ou non reconnue est refusée avec un message explicite. Les lieux sont partagés (« Lyon » et « lyon » désignent le même) ; les sources envoyées remplacent celles de l’événement. Ces mutations sont réservées aux wizards rédacteurs, et l’auteur de chaque modification est enregistré.
 
 L’exécutable boote sur `0.0.0.0:3000` et charge les pools via variables d’environnement `DATABASE_URL`, `NEO4J_URL`, `REDIS_URL`.
 
@@ -144,9 +172,10 @@ Chaque appel Redis lié aux sessions ou aux compteurs est borné à 500 ms. Le s
 - `npm run build` produit un bundle prêt à être servi par un CDN ou un reverse proxy simple.  
 - Variables optionnelles `VITE_GRAPHQL_URL` (défaut `/api/graphql`) et `VITE_AUTH_URL` (défaut `/api/auth`) pour cibler une API distante (l’origine doit alors figurer dans `CORS_ALLOWED_ORIGINS`).
 - Interface publique et d’administration, au design épuré (typographie système, barre translucide, mode sombre automatique, adaptée au mobile) :
-  - **Accueil / recherche** par nom et prénom (début de nom accepté), recherche rapide dans la barre de navigation (« Nom Prénom »).
+  - **Accueil / recherche** par nom et prénom (début de nom accepté), résultats avec années et lieu de naissance ; recherche rapide dans la barre de navigation (« Nom Prénom »).
   - **Fiche personne** (`#/personne/<id>/arbre|famille|analyses`) :
-    - *Arbre* : arbre ascendant horizontal numéroté selon Sosa, sur 2 à 4 générations, implexe visible, cases « Père / Mère inconnu(e) » ;
+    - *Événements* (onglet par défaut) : naissance, mariages et décès en frise chronologique, avec lieux, notes et sources ; ajout et modification pour les rédacteurs ;
+    - *Arbre* : arbre ascendant horizontal numéroté selon Sosa, sur 2 à 4 générations, avec les années de naissance et de décès, implexe visible, cases « Père / Mère inconnu(e) » ;
     - *Famille* : parents, unions (conjoint et enfants), frères et sœurs ;
     - *Analyses* : consanguinité avec jauge et repères, lien de parenté avec une personne choisie par son nom.
   - **Connexion des wizards** dans une fenêtre dédiée ; interrupteur « Fiche publique » pour les rédacteurs.

@@ -1,5 +1,6 @@
 mod auth_routes;
 mod config;
+mod events_api;
 mod graphql;
 mod rest;
 mod security;
@@ -188,7 +189,12 @@ async fn graphql_handler(
         )]);
         return GraphQLResponse::from(response).into_response();
     }
-    GraphQLResponse::from(state.schema.execute(request.data(viewer)).await).into_response()
+    // Chargeurs par requête : les naissances et décès d'une liste de
+    // personnes sont lus en une fois.
+    let request = request
+        .data(viewer)
+        .data(events_api::PersonEventsLoader::data_loader(state.db.postgres.clone()));
+    GraphQLResponse::from(state.schema.execute(request).await).into_response()
 }
 
 async fn graphql_playground() -> Html<String> {

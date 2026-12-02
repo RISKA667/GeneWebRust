@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
 import Avatar from "../components/Avatar";
-import { ChartIcon, LockIcon, PeopleIcon, TreeIcon } from "../components/Icons";
+import { CalendarIcon, ChartIcon, LockIcon, PeopleIcon, TreeIcon } from "../components/Icons";
 import SegmentedControl from "../components/SegmentedControl";
 import Switch from "../components/Switch";
-import { fullName, getPerson, setPrivacy } from "../lib/api";
+import { agree, eventSentence, fullName, getPerson, setPrivacy } from "../lib/api";
 import { personHref, type PersonTab } from "../lib/router";
 import { useSession } from "../lib/session";
 import type { PersonDetails } from "../types/graphql";
 import AnalysesTab from "./person/AnalysesTab";
+import EventsTab from "./person/EventsTab";
 import FamilyTab from "./person/FamilyTab";
 import PedigreeTab from "./person/PedigreeTab";
 
@@ -18,10 +19,11 @@ export default function PersonPage({ id, tab }: { id: string; tab: PersonTab }) 
   const [person, setPerson] = useState<PersonDetails | null | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [reload, setReload] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
-    setPerson(undefined);
+    if (reload === 0) setPerson(undefined);
     setError(null);
     getPerson(id)
       .then((p) => !cancelled && setPerson(p))
@@ -29,7 +31,9 @@ export default function PersonPage({ id, tab }: { id: string; tab: PersonTab }) 
     return () => {
       cancelled = true;
     };
-  }, [id]);
+  }, [id, reload]);
+
+  useEffect(() => setReload(0), [id]);
 
   if (error) {
     return <div className="empty"><h2>Fiche indisponible</h2><p>{error}</p></div>;
@@ -79,6 +83,18 @@ export default function PersonPage({ id, tab }: { id: string; tab: PersonTab }) 
               {[person.surnamePrefix, person.surname].filter(Boolean).join(" ")}
             </span>
           </h1>
+          {(person.birth || person.death) && (
+            <p className="profile-life">
+              {[
+                eventSentence(agree(person.sex, "Né", "Née"), person.birth),
+                eventSentence(agree(person.sex, "Décédé", "Décédée"), person.death),
+              ]
+                .filter(Boolean)
+                .map((sentence) => (
+                  <span key={sentence}>{sentence}</span>
+                ))}
+            </p>
+          )}
           <p className="profile-meta">
             <span>{SEX_LABEL[person.sex]}</span>
             {person.nicknames.length > 0 && <span>dit {person.nicknames.join(", ")}</span>}
@@ -108,6 +124,7 @@ export default function PersonPage({ id, tab }: { id: string; tab: PersonTab }) 
           label="Sections de la fiche"
           value={tab}
           segments={[
+            { value: "evenements", href: personHref(id, "evenements"), label: <><CalendarIcon width={17} height={17} /> Événements</> },
             { value: "arbre", href: personHref(id, "arbre"), label: <><TreeIcon width={17} height={17} /> Arbre</> },
             { value: "famille", href: personHref(id, "famille"), label: <><PeopleIcon width={17} height={17} /> Famille</> },
             { value: "analyses", href: personHref(id, "analyses"), label: <><ChartIcon width={17} height={17} /> Analyses</> },
@@ -115,6 +132,9 @@ export default function PersonPage({ id, tab }: { id: string; tab: PersonTab }) 
         />
       </nav>
 
+      {tab === "evenements" && (
+        <EventsTab person={person} onChanged={() => setReload((n) => n + 1)} />
+      )}
       {tab === "arbre" && <PedigreeTab personId={id} />}
       {tab === "famille" && <FamilyTab personId={id} />}
       {tab === "analyses" && <AnalysesTab person={person} />}

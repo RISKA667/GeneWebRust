@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import Avatar from "../../components/Avatar";
 import SegmentedControl from "../../components/SegmentedControl";
-import { getPedigree } from "../../lib/api";
+import { getPedigree, lifespan } from "../../lib/api";
 import { personHref } from "../../lib/router";
 import type { PedigreeEntry } from "../../types/graphql";
 
@@ -58,7 +58,11 @@ export default function PedigreeTab({ personId }: { personId: string }) {
           {sosa > 1 && <span className="link link-in" aria-hidden />}
           {hasParents && g < columns && <span className="link link-out" aria-hidden />}
           {entry ? (
-            <a className="tree-card" href={personHref(entry.person.id)}>
+            <a
+              className="tree-card"
+              href={personHref(entry.person.id, "arbre")}
+              title={[entry.person.firstName, entry.person.surname, lifespan(entry.person)].filter(Boolean).join(" ")}
+            >
               <Avatar
                 firstName={entry.person.firstName}
                 surname={entry.person.surname}
@@ -66,8 +70,11 @@ export default function PedigreeTab({ personId }: { personId: string }) {
                 size="sm"
               />
               <span className="tree-card-text">
-                <span className="tree-given">{entry.person.firstName}</span>
-                <span className="tree-family">{entry.person.surname}</span>
+                <span className="tree-name">
+                  <span className="tree-given">{entry.person.firstName}</span>{" "}
+                  <span className="tree-family">{entry.person.surname}</span>
+                </span>
+                <span className="tree-years">{lifespan(entry.person) || "\u00a0"}</span>
               </span>
               <span className="tree-sosa" title="Numéro de Sosa">{sosa}</span>
             </a>

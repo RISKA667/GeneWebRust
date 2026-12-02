@@ -31,12 +31,16 @@ use crate::tree::{generation_of, next_generation, push_unique, MAX_PEDIGREE_GENE
 #[derive(async_graphql::MergedObject, Default)]
 pub struct Query(QueryRoot, TreeQuery);
 
-pub type GenealogySchema = Schema<Query, MutationRoot, EmptySubscription>;
+/// Mutations : fiches et familles, puis événements datés.
+#[derive(async_graphql::MergedObject, Default)]
+pub struct Mutation(MutationRoot, crate::events_api::EventMutation);
+
+pub type GenealogySchema = Schema<Query, Mutation, EmptySubscription>;
 
 /// Schéma avec ses limites, sans données : `main` y ajoute la base, les
 /// tests l'utilisent tel quel.
-pub fn schema_builder(config: &Config) -> SchemaBuilder<Query, MutationRoot, EmptySubscription> {
-    Schema::build(Query::default(), MutationRoot, EmptySubscription)
+pub fn schema_builder(config: &Config) -> SchemaBuilder<Query, Mutation, EmptySubscription> {
+    Schema::build(Query::default(), Mutation::default(), EmptySubscription)
         .limit_depth(config.graphql_max_depth)
         .limit_complexity(config.graphql_max_complexity)
 }
@@ -53,7 +57,7 @@ fn access_error(err: AccessError) -> async_graphql::Error {
 }
 
 /// Exige un wizard autorisé à écrire et renvoie son identifiant.
-fn require_writer(ctx: &Context<'_>) -> async_graphql::Result<WizardId> {
+pub(crate) fn require_writer(ctx: &Context<'_>) -> async_graphql::Result<WizardId> {
     viewer(ctx).require_writer().map_err(access_error)
 }
 
@@ -237,6 +241,8 @@ struct PedigreeEntry {
 #[derive(SimpleObject)]
 struct UnionPayload {
     family_id: ID,
+    /// Mariage (date, lieu, sources), s'il est renseigné.
+    marriage: Option<crate::events_api::EventPayload>,
     spouse: Option<PersonPayload>,
     children: Vec<PersonPayload>,
 }
@@ -310,7 +316,10 @@ impl TreeQuery {
     /// Parents, unions (conjoint et enfants) et frères et sœurs. Les
     /// familles et les fiches invisibles pour l'auteur de la requête sont
     /// omises.
-    #[graphql(complexity = "50 + 30 * child_complexity")]
+    // Résultat de petite taille (parents, fratrie, unions d'une personne) :
+    // coût modéré pour que la requête complète du frontend, dates comprises,
+    // reste sous la limite.
+    #[graphql(complexity = "20 + 3 * child_complexity")]
     async fn family(
         &self,
         ctx: &Context<'_>,
@@ -367,6 +376,8 @@ impl TreeQuery {
                 .collect()
         };
 
+        let family_ids: Vec<FamilyId> = as_parent.iter().map(|f| f.id).collect();
+        let mut marriages = crate::events_api::marriages(ctx.data::<DatabasePool>()?, &family_ids).await?;
         let unions = as_parent
             .iter()
             .map(|family| {
@@ -376,6 +387,7 @@ impl TreeQuery {
                     .find(|p| *p != id);
                 UnionPayload {
                     family_id: ID::from(family.id.0.to_string()),
+                    marriage: marriages.remove(&family.id),
                     spouse: spouse.and_then(|s| pick(&[s]).into_iter().next()),
                     children: pick(&family.children),
                 }
@@ -403,6 +415,7 @@ fn relationship_cypher() -> String {
     )
 }
 
+#[derive(Default)]
 pub struct MutationRoot;
 
 #[Object]
@@ -705,7 +718,11 @@ fn format_relationship(degree: u32) -> String {
 }
 
 #[derive(Clone, SimpleObject)]
-struct PersonPayload {
+#[graphql(complex)]
+pub struct PersonPayload {
+    /// Identifiant typé, pour les champs calculés (naissance, décès).
+    #[graphql(skip)]
+    pub(crate) person_id: PersonId,
     id: ID,
     first_name: String,
     surname: String,
@@ -732,6 +749,7 @@ impl PersonPayload {
 impl From<Person> for PersonPayload {
     fn from(person: Person) -> Self {
         Self {
+            person_id: person.id,
             id: ID::from(person.id.0.to_string()),
             first_name: person.first_name,
             surname: person.surname,
@@ -852,7 +870,7 @@ fn parse_optional_date(value: Option<String>) -> async_graphql::Result<Option<Na
     }
 }
 
-fn parse_uuid(id: &ID) -> async_graphql::Result<Uuid> {
+pub(crate) fn parse_uuid(id: &ID) -> async_graphql::Result<Uuid> {
     Uuid::parse_str(id.as_str()).map_err(|err| async_graphql::Error::new(err.to_string()))
 }
 
@@ -939,6 +957,10 @@ mod tests {
             format!(r#"mutation {{ removeFamilyChild(familyId: "{id}", childId: "{id}") {{ id }} }}"#),
             format!(r#"mutation {{ setFamilyPrivacy(familyId: "{id}", public: false) {{ id }} }}"#),
             format!(r#"mutation {{ addFamilyEvent(familyId: "{id}", event: {{eventType: "x"}}) {{ id }} }}"#),
+            format!(r#"mutation {{ setPersonEvent(personId: "{id}", kind: BIRTH, input: {{date: "1850"}}) {{ id }} }}"#),
+            format!(r#"mutation {{ clearPersonEvent(personId: "{id}", kind: DEATH) }}"#),
+            format!(r#"mutation {{ setMarriage(familyId: "{id}", input: {{place: "Lyon"}}) {{ id }} }}"#),
+            format!(r#"mutation {{ clearMarriage(familyId: "{id}") }}"#),
         ] {
             let response = run(&mutation, None).await;
             assert_eq!(
@@ -988,6 +1010,35 @@ mod tests {
             r#"{{ ancestors(personId: "{id}", generations: 30) {{ id firstName surname surnamePrefix nicknames sex public notes updatedBy }} }}"#
         );
         assert!(is_limit_error(&run(&deep_ancestors, None).await));
+    }
+
+    /// Requête exacte de l'onglet Famille et de l'onglet Événements.
+    #[tokio::test]
+    async fn famille_avec_dates_et_sources_acceptee() {
+        let id = Uuid::new_v4();
+        let brief = "date { display phrase year } place";
+        let summary = format!("id firstName surname surnamePrefix sex public birth {{ {brief} }} death {{ {brief} }}");
+        let full = format!("id {brief} notes sources {{ id title author publicationInfo repository notes }}");
+        let query = format!(
+            r#"{{ family(personId: "{id}") {{ parents {{ {summary} }} siblings {{ {summary} }}
+                unions {{ familyId marriage {{ {full} }} spouse {{ {summary} }} children {{ {summary} }} }} }} }}"#
+        );
+        let response = run(&query, None).await;
+        assert!(!is_limit_error(&response), "{:?}", response.errors);
+    }
+
+    #[tokio::test]
+    async fn arbre_et_recherche_avec_dates_acceptes() {
+        // Requêtes du frontend avec naissance et décès sur chaque personne.
+        let id = Uuid::new_v4();
+        let ev = "{ date { display year } place }";
+        for query in [
+            format!(r#"{{ pedigree(personId: "{id}", generations: 4) {{ sosa generation person {{ id firstName surname surnamePrefix sex public birth {ev} death {ev} }} }} }}"#),
+            format!(r#"{{ searchPersons(surname: "x", firstName: "") {{ id firstName surname surnamePrefix sex public birth {ev} death {ev} }} }}"#),
+        ] {
+            let response = run(&query, None).await;
+            assert!(!is_limit_error(&response), "{:?}", response.errors);
+        }
     }
 
     #[tokio::test]

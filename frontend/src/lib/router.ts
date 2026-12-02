@@ -1,19 +1,19 @@
 import { useEffect, useState } from "react";
 
-export type PersonTab = "arbre" | "famille" | "analyses";
+export type PersonTab = "evenements" | "arbre" | "famille" | "analyses";
 
 export type Route =
   | { name: "home"; surname: string; firstName: string }
   | { name: "person"; id: string; tab: PersonTab };
 
-const TABS: PersonTab[] = ["arbre", "famille", "analyses"];
+const TABS: PersonTab[] = ["evenements", "arbre", "famille", "analyses"];
 
 /** Lit une route dans un fragment d'URL (`#/personne/<id>/famille`…). */
 export function parseRoute(hash: string): Route {
   const [path, queryString = ""] = hash.replace(/^#/, "").split("?");
   const parts = path.split("/").filter(Boolean).map(decodeURIComponent);
   if (parts[0] === "personne" && parts[1]) {
-    const tab = TABS.includes(parts[2] as PersonTab) ? (parts[2] as PersonTab) : "arbre";
+    const tab = TABS.includes(parts[2] as PersonTab) ? (parts[2] as PersonTab) : "evenements";
     return { name: "person", id: parts[1], tab };
   }
   const query = new URLSearchParams(queryString);
@@ -24,7 +24,7 @@ export function parseRoute(hash: string): Route {
   };
 }
 
-export function personHref(id: string, tab: PersonTab = "arbre") {
+export function personHref(id: string, tab: PersonTab = "evenements") {
   return `#/personne/${encodeURIComponent(id)}/${tab}`;
 }
 

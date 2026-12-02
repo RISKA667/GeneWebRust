@@ -1,5 +1,7 @@
 import { graphqlRequest } from "./graphqlClient";
 import type {
+  EventInput,
+  EventSummary,
   PedigreeEntry,
   PersonDetails,
   PersonFamily,
@@ -7,7 +9,9 @@ import type {
   RelationshipPayload,
 } from "../types/graphql";
 
-const SUMMARY = "id firstName surname surnamePrefix sex public";
+const BRIEF_EVENT = "date { display phrase year } place";
+const SUMMARY = `id firstName surname surnamePrefix sex public birth { ${BRIEF_EVENT} } death { ${BRIEF_EVENT} }`;
+const FULL_EVENT = `id ${BRIEF_EVENT} notes sources { id title author publicationInfo repository notes }`;
 
 export async function searchPersons(surname: string, firstName: string) {
   const data = await graphqlRequest<{ searchPersons: PersonSummary[] }>({
@@ -21,7 +25,13 @@ export async function searchPersons(surname: string, firstName: string) {
 
 export async function getPerson(id: string) {
   const data = await graphqlRequest<{ person: PersonDetails | null }>({
-    query: `query Person($id: ID!) { person(id: $id) { ${SUMMARY} nicknames notes } }`,
+    query: `query Person($id: ID!) {
+      person(id: $id) {
+        id firstName surname surnamePrefix sex public nicknames notes
+        birth { ${FULL_EVENT} }
+        death { ${FULL_EVENT} }
+      }
+    }`,
     variables: { id },
   });
   return data.person;
@@ -43,7 +53,7 @@ export async function getFamily(id: string) {
       family(personId: $id) {
         parents { ${SUMMARY} }
         siblings { ${SUMMARY} }
-        unions { familyId spouse { ${SUMMARY} } children { ${SUMMARY} } }
+        unions { familyId marriage { ${FULL_EVENT} } spouse { ${SUMMARY} } children { ${SUMMARY} } }
       }
     }`,
     variables: { id },
@@ -77,6 +87,74 @@ export async function setPrivacy(id: string, isPublic: boolean) {
     variables: { id, p: isPublic },
   });
   return data.setPersonPrivacy.public;
+}
+
+function cleanInput(input: EventInput) {
+  return {
+    date: input.date.trim() || null,
+    place: input.place.trim() || null,
+    notes: input.notes.trim() || null,
+    sources: input.sources
+      .filter((s) => s.title.trim())
+      .map((s) => ({
+        title: s.title.trim(),
+        author: s.author?.trim() || null,
+        publicationInfo: s.publicationInfo?.trim() || null,
+        repository: s.repository?.trim() || null,
+        notes: s.notes?.trim() || null,
+      })),
+  };
+}
+
+export async function setPersonEvent(personId: string, kind: "BIRTH" | "DEATH", input: EventInput) {
+  await graphqlRequest({
+    query: `mutation SetEvent($id: ID!, $k: PersonEventKind!, $i: EventInput!) {
+      setPersonEvent(personId: $id, kind: $k, input: $i) { id }
+    }`,
+    variables: { id: personId, k: kind, i: cleanInput(input) },
+  });
+}
+
+export async function clearPersonEvent(personId: string, kind: "BIRTH" | "DEATH") {
+  await graphqlRequest({
+    query: `mutation ClearEvent($id: ID!, $k: PersonEventKind!) { clearPersonEvent(personId: $id, kind: $k) }`,
+    variables: { id: personId, k: kind },
+  });
+}
+
+export async function setMarriage(familyId: string, input: EventInput) {
+  await graphqlRequest({
+    query: `mutation SetMarriage($f: ID!, $i: EventInput!) { setMarriage(familyId: $f, input: $i) { id } }`,
+    variables: { f: familyId, i: cleanInput(input) },
+  });
+}
+
+export async function clearMarriage(familyId: string) {
+  await graphqlRequest({
+    query: `mutation ClearMarriage($f: ID!) { clearMarriage(familyId: $f) }`,
+    variables: { f: familyId },
+  });
+}
+
+/** « 1850 – 1912 », « ° 1850 », « † 1912 » ou chaîne vide. */
+export function lifespan(p: Pick<PersonSummary, "birth" | "death">) {
+  const born = p.birth?.date?.year;
+  const died = p.death?.date?.year;
+  if (born && died) return `${born} – ${died}`;
+  if (born) return `° ${born}`;
+  if (died) return `† ${died}`;
+  return "";
+}
+
+/** Accord selon le sexe : « Né » / « Née » / « Né(e) ». */
+export function agree(sex: PersonSummary["sex"], masculine: string, feminine: string) {
+  return sex === "MALE" ? masculine : sex === "FEMALE" ? feminine : `${masculine}(e)`;
+}
+
+/** « née le 12 mars 1850 à Lyon » (sans majuscule initiale). */
+export function eventSentence(verb: string, event: EventSummary | null | undefined) {
+  if (!event || (!event.date && !event.place)) return "";
+  return [verb, event.date?.phrase, event.place ? `à ${event.place}` : ""].filter(Boolean).join(" ");
 }
 
 /** Nom affiché : « Prénom de NOM ». */

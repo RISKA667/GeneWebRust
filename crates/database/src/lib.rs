@@ -10,8 +10,12 @@ use chrono::{NaiveDate, NaiveDateTime};
 use uuid::Uuid;
 
 pub mod auth_store;
+pub mod events;
 
 pub use auth_store::{RateCounter, SessionStore, WizardRecord, WizardRepository};
+pub use events::{
+    EventDraft, EventKind, EventOwner, EventRecord, EventRepository, SourceDraft, SourceRecord,
+};
 
 type PgTx<'a> = Transaction<'a, Postgres>;
 

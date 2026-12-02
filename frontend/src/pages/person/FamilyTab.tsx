@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import PersonRow from "../../components/PersonRow";
-import { fullName, getFamily } from "../../lib/api";
+import { eventSentence, fullName, getFamily } from "../../lib/api";
 import type { PersonFamily, PersonSummary } from "../../types/graphql";
 
 function parentLabel(p: PersonSummary) {
@@ -60,6 +60,9 @@ export default function FamilyTab({ personId }: { personId: string }) {
               {family.unions.length > 1 ? `Union ${index + 1}` : "Union"}
               {union.spouse && <span className="list-heading-detail"> avec {fullName(union.spouse)}</span>}
             </h3>
+            {union.marriage && (union.marriage.date || union.marriage.place) && (
+              <p className="union-marriage">{eventSentence("Mariage", union.marriage)}</p>
+            )}
             <ul className="list">
               {union.spouse && <PersonRow person={union.spouse} detail="Conjoint" />}
               {union.children.map((c) => (
