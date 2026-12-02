@@ -1616,3 +1616,361 @@ a.tree-card:hover {
     flex-wrap: wrap;
   }
 }
+
+/* ---------- Lieux ---------- */
+
+.nav-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  color: var(--text);
+  font-size: 15px;
+  white-space: nowrap;
+}
+
+.nav-link:hover {
+  background: var(--surface-2);
+}
+
+.hero-left {
+  text-align: left;
+  padding: 8px 0 24px;
+}
+
+.hero-left h1 {
+  font-size: 40px;
+}
+
+.hero-left .hero-subtitle {
+  margin: 8px 0 0;
+  max-width: none;
+  font-size: 17px;
+}
+
+.places-search {
+  max-width: 480px;
+  margin-top: 20px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.map-panel {
+  padding: 8px;
+  margin-bottom: 28px;
+  overflow: hidden;
+}
+
+.map {
+  width: 100%;
+  border-radius: 14px;
+  overflow: hidden;
+  z-index: 0;
+  background: var(--surface-2);
+}
+
+.leaflet-container {
+  font-family: var(--font);
+}
+
+.leaflet-tooltip {
+  border: none;
+  border-radius: 8px;
+  box-shadow: var(--shadow-lg);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .leaflet-tile-pane {
+    filter: invert(1) hue-rotate(180deg) brightness(0.85) contrast(0.9);
+  }
+}
+
+.place-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.place-icon.muted {
+  background: var(--surface-2);
+  color: var(--text-3);
+}
+
+.badge-muted {
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+
+.load-more {
+  display: flex;
+  justify-content: center;
+  margin-top: 16px;
+}
+
+.breadcrumb {
+  margin-bottom: 12px;
+  font-size: 15px;
+  color: var(--text-2);
+}
+
+.place-badge {
+  display: grid;
+  place-items: center;
+  width: 96px;
+  height: 96px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.coords {
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  font-weight: 500;
+}
+
+.place-editor {
+  margin-top: 20px;
+}
+
+.place-editor .editor {
+  border: none;
+  box-shadow: none;
+  padding: 0;
+}
+
+.place-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: 20px;
+  margin: 24px 0 28px;
+  align-items: start;
+}
+
+.place-grid .map-panel {
+  margin: 0;
+}
+
+.place-grid > :only-child {
+  grid-column: 1 / -1;
+}
+
+.stats {
+  display: grid;
+  gap: 12px;
+}
+
+.stat-tile {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 16px 20px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.stat-number {
+  font-size: 34px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+}
+
+.stat-label {
+  color: var(--text-2);
+}
+
+.place-event {
+  display: grid;
+  grid-template-columns: 110px 170px 1fr;
+  align-items: center;
+}
+
+.event-kind {
+  justify-self: start;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.kind-birth {
+  background: rgba(52, 199, 89, 0.16);
+  color: var(--success);
+}
+
+.kind-marriage {
+  background: rgba(255, 159, 10, 0.18);
+  color: #b25f00;
+}
+
+.kind-death {
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+
+.event-when {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+  font-size: 15px;
+}
+
+.merge-panel {
+  margin-top: 28px;
+}
+
+.picker-hint {
+  margin-top: 6px;
+  font-size: 13px;
+  color: var(--text-3);
+}
+
+.place-picker input {
+  width: 100%;
+  border: none;
+  outline: none;
+  background: transparent;
+  padding: 2px 0;
+}
+
+.field .place-picker,
+.field .picker-chip {
+  margin-top: 2px;
+}
+
+.place-chip {
+  background: var(--surface);
+}
+
+.pin {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.pin-muted {
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+
+.geocode {
+  margin-bottom: 14px;
+}
+
+.geocode-bar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.geocode-bar input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 10px;
+  background: var(--surface-2);
+  outline: none;
+}
+
+.geocode-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 6px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+
+.geocode-list button {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+
+.geocode-list button:hover {
+  background: var(--surface);
+}
+
+.coords-group {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+
+.coords-group .field + .field {
+  border-top: none;
+  border-left: 0.5px solid var(--separator);
+}
+
+@media (max-width: 640px) {
+  .nav-link span {
+    display: none;
+  }
+
+  .nav-link {
+    padding: 6px;
+  }
+
+  .hero-left h1 {
+    font-size: 32px;
+  }
+
+  .place-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .stats {
+    grid-template-columns: repeat(3, 1fr);
+  }
+
+  .stat-tile {
+    flex-direction: column;
+    align-items: flex-start;
+    padding: 12px;
+  }
+
+  .stat-number {
+    font-size: 26px;
+  }
+
+  .place-event {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+
+  .place-badge {
+    width: 72px;
+    height: 72px;
+  }
+
+  .geocode-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
+/* La liste de suggestions d'un sélecteur ne doit pas être rognée par le
+   groupe de champs qui la contient. */
+.editor .field-group {
+  overflow: visible;
+}
+
+.place-picker .picker-list {
+  z-index: 20;
+}

@@ -4,7 +4,9 @@ export type PersonTab = "evenements" | "arbre" | "famille" | "analyses";
 
 export type Route =
   | { name: "home"; surname: string; firstName: string }
-  | { name: "person"; id: string; tab: PersonTab };
+  | { name: "person"; id: string; tab: PersonTab }
+  | { name: "places"; search: string }
+  | { name: "place"; id: string };
 
 const TABS: PersonTab[] = ["evenements", "arbre", "famille", "analyses"];
 
@@ -17,6 +19,12 @@ export function parseRoute(hash: string): Route {
     return { name: "person", id: parts[1], tab };
   }
   const query = new URLSearchParams(queryString);
+  if (parts[0] === "lieux") {
+    return { name: "places", search: query.get("q") ?? "" };
+  }
+  if (parts[0] === "lieu" && parts[1]) {
+    return { name: "place", id: parts[1] };
+  }
   return {
     name: "home",
     surname: query.get("nom") ?? "",
@@ -26,6 +34,14 @@ export function parseRoute(hash: string): Route {
 
 export function personHref(id: string, tab: PersonTab = "evenements") {
   return `#/personne/${encodeURIComponent(id)}/${tab}`;
+}
+
+export function placeHref(id: string) {
+  return `#/lieu/${encodeURIComponent(id)}`;
+}
+
+export function placesHref(search = "") {
+  return search ? `#/lieux?q=${encodeURIComponent(search)}` : "#/lieux";
 }
 
 export function searchHref(surname: string, firstName = "") {

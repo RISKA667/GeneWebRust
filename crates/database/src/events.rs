@@ -9,6 +9,8 @@ use genealogy_types::{FamilyId, PersonId, WizardId};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+use crate::places::{place_columns, resolve_place, row_to_place, PlaceRecord, PlaceRef};
+
 /// Événements principaux d'une fiche.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EventKind {
@@ -75,7 +77,7 @@ pub struct EventRecord {
     pub owner: EventOwner,
     pub kind: EventKind,
     pub date: Option<GenealogicalDate>,
-    pub place: Option<String>,
+    pub place: Option<PlaceRecord>,
     pub notes: Option<String>,
     pub sources: Vec<SourceRecord>,
 }
@@ -84,7 +86,8 @@ pub struct EventRecord {
 #[derive(Debug, Clone, Default)]
 pub struct EventDraft {
     pub date: Option<GenealogicalDate>,
-    pub place: Option<String>,
+    /// Lieu choisi par son identifiant, ou saisi par son nom.
+    pub place: Option<PlaceRef>,
     pub notes: Option<String>,
     pub sources: Vec<SourceDraft>,
 }
@@ -94,8 +97,7 @@ pub struct EventRepository {
 }
 
 const EVENT_COLUMNS: &str = "e.id, e.person_id, e.family_id, e.event_type, e.date_type, \
-     e.date_value, e.date_granularity, e.date_value_end, e.date_end_granularity, \
-     p.name AS place, e.notes";
+     e.date_value, e.date_granularity, e.date_value_end, e.date_end_granularity, e.notes";
 
 impl EventRepository {
     pub fn new(postgres: PgPool) -> Self {
@@ -121,9 +123,10 @@ impl EventRepository {
         }
         let kind_names: Vec<&str> = kinds.iter().map(|k| k.as_str()).collect();
         let rows = sqlx::query(&format!(
-            "SELECT {EVENT_COLUMNS}
+            "SELECT {EVENT_COLUMNS}, {place}
              FROM events e LEFT JOIN places p ON p.id = e.place_id
-             WHERE {owner_filter} AND e.event_type = ANY($2)"
+             WHERE {owner_filter} AND e.event_type = ANY($2)",
+            place = place_columns("p"),
         ))
         .bind(ids)
         .bind(&kind_names)
@@ -169,8 +172,8 @@ impl EventRepository {
     }
 
     /// Crée ou remplace l'événement `kind` de `owner`, en une transaction :
-    /// lieu (partagé, retrouvé sans tenir compte de la casse), date, notes et
-    /// sources (celles de l'ancien événement sont supprimées).
+    /// lieu (par identifiant, ou par nom s'il est unique, sinon créé), date,
+    /// notes et sources (celles de l'ancien événement sont supprimées).
     pub async fn set(
         &self,
         owner: EventOwner,
@@ -181,8 +184,9 @@ impl EventRepository {
         check_owner(owner, kind)?;
         let mut tx = self.postgres.begin().await?;
 
-        let place_id = match draft.place.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-            Some(name) => Some(upsert_place(&mut tx, name).await?),
+        let place_id = match &draft.place {
+            Some(PlaceRef::Name(name)) if name.trim().is_empty() => None,
+            Some(place) => Some(resolve_place(&mut tx, place, updated_by).await?),
             None => None,
         };
 
@@ -309,20 +313,6 @@ fn clean(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|v| !v.is_empty())
 }
 
-async fn upsert_place(tx: &mut Transaction<'_, Postgres>, name: &str) -> Result<Uuid> {
-    // `DO UPDATE` (sans effet) plutôt que `DO NOTHING` pour que `RETURNING`
-    // renvoie aussi l'identifiant d'un lieu déjà connu.
-    Ok(sqlx::query_scalar(
-        "INSERT INTO places (id, name) VALUES ($1, $2)
-         ON CONFLICT ((lower(name))) DO UPDATE SET name = places.name
-         RETURNING id",
-    )
-    .bind(Uuid::new_v4())
-    .bind(name)
-    .fetch_one(&mut **tx)
-    .await?)
-}
-
 async fn delete_event_sources(tx: &mut Transaction<'_, Postgres>, event_id: Uuid) -> Result<()> {
     sqlx::query(
         "DELETE FROM sources WHERE id IN (SELECT source_id FROM event_sources WHERE event_id = $1)",
@@ -359,7 +349,7 @@ fn row_to_event(row: &sqlx::postgres::PgRow) -> Option<EventRecord> {
         owner,
         kind,
         date,
-        place: row.get("place"),
+        place: row_to_place(row),
         notes: row.get("notes"),
         sources: Vec::new(),
     })

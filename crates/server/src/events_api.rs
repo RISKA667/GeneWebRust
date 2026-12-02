@@ -12,13 +12,14 @@ use async_graphql::dataloader::{DataLoader, Loader};
 use async_graphql::{ComplexObject, Context, Enum, InputObject, Object, SimpleObject, ID};
 use database::{
     DatabasePool, EventDraft, EventKind, EventOwner, EventRecord, EventRepository,
-    FamilyRepository, PersonRepository, SourceDraft, SourceRecord,
+    FamilyRepository, PersonRepository, PlaceRef, SourceDraft, SourceRecord,
 };
 use genealogy_types::dates::{parse_date, DateQualifier, GenealogicalDate};
 use genealogy_types::{FamilyId, PersonId};
 use sqlx::PgPool;
 
 use crate::graphql::{parse_uuid, require_writer, PersonPayload};
+use crate::places_api::PlacePayload;
 
 // ---------------------------------------------------------------- Lecture
 
@@ -123,7 +124,8 @@ pub struct EventPayload {
     id: ID,
     kind: EventKindGql,
     date: Option<DatePayload>,
-    place: Option<String>,
+    /// Lieu de l'événement, avec son identifiant et ses coordonnées.
+    place: Option<PlacePayload>,
     notes: Option<String>,
     sources: Vec<SourcePayload>,
 }
@@ -134,7 +136,7 @@ impl From<EventRecord> for EventPayload {
             id: ID::from(e.id.to_string()),
             kind: e.kind.into(),
             date: e.date.map(Into::into),
-            place: e.place,
+            place: e.place.map(Into::into),
             notes: e.notes,
             sources: e.sources.into_iter().map(Into::into).collect(),
         }
@@ -241,11 +243,15 @@ pub struct SourceInput {
 }
 
 /// Contenu d'un événement. La date est saisie en texte libre (« 12/03/1850 »,
-/// « vers 1850 », « entre 1850 et 1852 »…). Les sources fournies remplacent
+/// « vers 1850 », « entre 1850 et 1852 »…). Le lieu se désigne par son
+/// identifiant (`placeId`, prioritaire) ou par son nom (`place`) : un nom
+/// connu d'un seul lieu le désigne, un nom inconnu crée un lieu, un nom
+/// porté par plusieurs lieux est refusé. Les sources fournies remplacent
 /// les précédentes.
 #[derive(InputObject, Clone, Default)]
 pub struct EventInput {
     pub date: Option<String>,
+    pub place_id: Option<ID>,
     pub place: Option<String>,
     pub notes: Option<String>,
     #[graphql(default)]
@@ -312,9 +318,16 @@ pub fn validate_event_input(input: &EventInput) -> Result<EventDraft, String> {
             notes: source.notes.clone(),
         });
     }
+    let place = match (&input.place_id, input.place.as_deref().map(str::trim)) {
+        (Some(id), _) => Some(PlaceRef::Id(
+            uuid::Uuid::parse_str(id.as_str()).map_err(|_| "Lieu : identifiant invalide".to_string())?,
+        )),
+        (None, Some(name)) if !name.is_empty() => Some(PlaceRef::Name(name.to_string())),
+        _ => None,
+    };
     Ok(EventDraft {
         date,
-        place: input.place.clone(),
+        place,
         notes: input.notes.clone(),
         sources,
     })
@@ -416,10 +429,40 @@ mod tests {
                 repository: Some("AD69".into()),
                 ..Default::default()
             }],
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(draft.date.unwrap().to_french(), "vers 1850");
         assert_eq!(draft.sources[0].title, "Registre des baptêmes");
+    }
+
+    #[test]
+    fn lieu_par_identifiant_ou_par_nom() {
+        let id = uuid::Uuid::new_v4();
+        let by_id = validate_event_input(&EventInput {
+            place_id: Some(ID::from(id.to_string())),
+            place: Some("ignoré".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(by_id.place, Some(PlaceRef::Id(id)));
+        let by_name = validate_event_input(&EventInput {
+            place: Some(" Lyon ".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(by_name.place, Some(PlaceRef::Name("Lyon".into())));
+        let empty = validate_event_input(&EventInput {
+            place: Some("  ".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(empty.place, None);
+        let bad = validate_event_input(&EventInput {
+            place_id: Some(ID::from("pas-un-uuid")),
+            ..Default::default()
+        });
+        assert_eq!(bad.unwrap_err(), "Lieu : identifiant invalide");
     }
 
     #[test]

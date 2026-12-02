@@ -32,7 +32,7 @@ Workspace Cargo (`Cargo.toml` racine) → 11 crates principales :
 
 ## 🗄️ Stockage & accès aux données
 
-- **PostgreSQL** : tables `persons`, `families`, `events`, `places`, `sources`, etc. Migrations dans `crates/database/migrations/` : `001_initial_schema.sql`, puis `002_dated_events.sql` (dates partielles ou approximatives, une naissance et un décès par personne, un mariage par famille, lieux dédoublonnés, ordre des sources).
+- **PostgreSQL** : tables `persons`, `families`, `events`, `places`, `sources`, etc. Migrations dans `crates/database/migrations/`, à appliquer dans l’ordre : `001_initial_schema.sql`, `002_dated_events.sql` (dates partielles ou approximatives, une naissance et un décès par personne, un mariage par famille, ordre des sources), `003_places.sql` (lieux identifiés : homonymes autorisés, coordonnées validées, origine des coordonnées).
 - **Neo4j** : stockage des graphes de parenté (`PersonRepository::create_neo4j_node`).  
 - **Redis** (7.0 ou plus) : cache objet (`person:{uuid}`, TTL 1h), sessions des wizards et compteurs de limitation de débit.
 
@@ -57,14 +57,14 @@ Crate `server` :
 
 - Axum 0.8 + `tower-http` (CORS, délai maximal, taille de corps).
 - GraphQL via `async-graphql` 7.
-- Résolveurs exposés : `person` (avec `birth` / `death`), `searchPersons`, `ancestors`, `pedigree` (arbre Sosa, 8 générations au plus), `family` (parents, unions avec `marriage`, fratrie), `consanguinity`, `calculateRelationship`.
+- Résolveurs exposés : `person` (avec `birth` / `death`), `searchPersons`, `ancestors`, `pedigree` (arbre Sosa, 8 générations au plus), `family` (parents, unions avec `marriage`, fratrie), `places` (index des lieux), `place` (fiche d’un lieu), `geocoderEnabled`, `consanguinity`, `calculateRelationship`.
 - Les types GraphQL (`PersonPayload`, `SexGql`, `RelationshipPayload`) encapsulent les entités métiers pour éviter de coupler `genealogy-types` à GraphQL.
 - REST de compat’ : `GET /api/persons/{id}`, `GET /api/search`.
 - Authentification : `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`.
 - POST `/api/graphql` accepte toutes les requêtes ; GET seulement les lectures (une mutation en GET est refusée). `/playground` expose l’UI Playground (désactivable).
 - Mutations disponibles : `createPerson`, `updatePerson`, `setPersonPrivacy`, `createFamily`, `updateFamily`,
   `addFamilyChild`, `removeFamilyChild`, `setFamilyPrivacy`, `addFamilyEvent`, `setPersonEvent`, `clearPersonEvent`,
-  `setMarriage`, `clearMarriage`.
+  `setMarriage`, `clearMarriage`, `createPlace`, `updatePlace`, `mergePlaces`, `geocodePlace`.
 
 ### Naissances, mariages et décès
 
@@ -92,6 +92,18 @@ La date se saisit en texte libre, en français :
 | `entre 1850 et 1852`, `1850..1852` | entre 1850 et 1852 |
 
 Une date impossible (31 février) ou non reconnue est refusée avec un message explicite. Les lieux sont partagés (« Lyon » et « lyon » désignent le même) ; les sources envoyées remplacent celles de l’événement. Ces mutations sont réservées aux wizards rédacteurs, et l’auteur de chaque modification est enregistré.
+
+### Lieux
+
+Chaque lieu est une entité avec son propre identifiant : deux communes homonymes (« Saint-Martin ») coexistent sans être confondues. Un lieu porte un nom affiché, ses composantes (lieu-dit, commune, département, région, pays), des coordonnées WGS 84 en degrés décimaux (validées : latitude dans [-90, 90], longitude dans [-180, 180], toujours par paire), l’origine de ces coordonnées (saisie manuelle ou OpenStreetMap), une référence OpenStreetMap et des notes.
+
+- **Désigner un lieu dans un événement** : `placeId` (recommandé) ou `place` (nom). Un nom connu d’un seul lieu le désigne, un nom inconnu crée un lieu, un nom porté par plusieurs lieux est refusé (« choisissez-le dans la liste »).
+- **Index** : `places(search, limit, offset)` liste les lieux par ordre alphabétique avec le nombre de naissances, mariages et décès. Un visiteur ne voit que les lieux portant au moins un événement visible (personne publique, ou mariage d’une famille publique dont un conjoint est public) ; les wizards voient tous les lieux.
+- **Fiche** : `place(id, eventLimit)` donne les coordonnées, les compteurs et la chronologie des événements avec les personnes visibles.
+- **Édition** (rédacteurs) : `createPlace`, `updatePlace`, `mergePlaces(sourceId, targetId)` pour fusionner un doublon (ses événements passent au lieu conservé).
+- **Géocodage** (rédacteurs, optionnel) : `geocodePlace(query)` interroge un service compatible Nominatim et propose jusqu’à 5 lieux avec coordonnées (7 décimales) et composantes. Seul le texte recherché est envoyé ; le serveur respecte la politique du service public (User-Agent identifiant l’application, une requête par seconde au plus).
+
+Dans l’interface, la page **Lieux** (`#/lieux`) affiche l’index avec une carte OpenStreetMap, et chaque lieu a sa fiche (`#/lieu/<id>`) : carte, coordonnées, lien vers openstreetmap.org, chronologie, et pour les rédacteurs, modification, recherche de coordonnées et fusion.
 
 L’exécutable boote sur `0.0.0.0:3000` et charge les pools via variables d’environnement `DATABASE_URL`, `NEO4J_URL`, `REDIS_URL`.
 
@@ -158,6 +170,8 @@ Coûts déclarés : `consanguinity` 200, `calculateRelationship` 100, `searchPer
 - `TRUST_PROXY` (défaut `false`) : derrière un reverse proxy qui réécrit `X-Forwarded-For`, prend la dernière adresse de cet en-tête comme IP du client.
 - `CORS_ALLOWED_ORIGINS` : origines autorisées, séparées par des virgules.
 - `ENABLE_PLAYGROUND` (défaut `true`).
+- `GEOCODER_URL` : service de géocodage compatible Nominatim (ex. `https://nominatim.openstreetmap.org`). Absent : géocodage désactivé.
+- `GEOCODER_USER_AGENT` : identification de l’application auprès de ce service (obligatoire avec `GEOCODER_URL`, ex. `Roglo (contact@exemple.org)`).
 
 Une valeur invalide empêche le serveur de démarrer.
 

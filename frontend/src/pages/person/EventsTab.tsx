@@ -9,7 +9,7 @@ import {
   setMarriage,
   setPersonEvent,
 } from "../../lib/api";
-import { personHref } from "../../lib/router";
+import { personHref, placeHref } from "../../lib/router";
 import { useSession } from "../../lib/session";
 import type { EventDetails, EventInput, PersonDetails, UnionSummary } from "../../types/graphql";
 
@@ -27,7 +27,11 @@ function EventBody({ event }: { event: EventDetails }) {
   return (
     <>
       {event.date && <p className="event-date">{event.date.display}</p>}
-      {event.place && <p className="event-place">{event.place}</p>}
+      {event.place && (
+        <p className="event-place">
+          <a href={placeHref(event.place.id)}>{event.place.name}</a>
+        </p>
+      )}
       {event.notes && <p className="event-notes">{event.notes}</p>}
       {event.sources.length > 0 && (
         <div className="event-sources">

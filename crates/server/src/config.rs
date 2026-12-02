@@ -39,6 +39,12 @@ pub struct Config {
     pub graphql_max_complexity: usize,
     /// Sert l'interface Playground sur `/playground` (`ENABLE_PLAYGROUND`).
     pub enable_playground: bool,
+    /// Service de géocodage compatible Nominatim (`GEOCODER_URL`), par
+    /// exemple `https://nominatim.openstreetmap.org`. Absent : désactivé.
+    pub geocoder_url: Option<String>,
+    /// User-Agent identifiant l'application auprès du service de géocodage
+    /// (`GEOCODER_USER_AGENT`), obligatoire avec `GEOCODER_URL`.
+    pub geocoder_user_agent: String,
 }
 
 impl Default for Config {
@@ -57,6 +63,8 @@ impl Default for Config {
             graphql_max_depth: 10,
             graphql_max_complexity: 1000,
             enable_playground: true,
+            geocoder_url: None,
+            geocoder_user_agent: String::new(),
         }
     }
 }
@@ -118,6 +126,11 @@ impl Config {
                 d.graphql_max_complexity,
             )?,
             enable_playground: parse_bool(vars, "ENABLE_PLAYGROUND", d.enable_playground)?,
+            geocoder_url: vars
+                .get("GEOCODER_URL")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+            geocoder_user_agent: vars.get("GEOCODER_USER_AGENT").cloned().unwrap_or_default(),
         })
     }
 }

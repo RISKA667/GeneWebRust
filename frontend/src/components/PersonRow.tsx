@@ -11,7 +11,7 @@ interface PersonRowProps {
 
 /** Ligne de liste groupée menant à la fiche d'une personne. */
 export default function PersonRow({ person, detail }: PersonRowProps) {
-  const subtitle = [detail, lifespan(person), person.birth?.place].filter(Boolean).join(" · ");
+  const subtitle = [detail, lifespan(person), person.birth?.place?.name].filter(Boolean).join(" · ");
   return (
     <li>
       <a className="row" href={personHref(person.id)}>

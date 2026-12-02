@@ -29,11 +29,15 @@ use crate::tree::{generation_of, next_generation, push_unique, MAX_PEDIGREE_GENE
 
 /// Requêtes publiques : lecture des fiches et calculs, puis arbre et famille.
 #[derive(async_graphql::MergedObject, Default)]
-pub struct Query(QueryRoot, TreeQuery);
+pub struct Query(QueryRoot, TreeQuery, crate::places_api::PlaceQuery);
 
 /// Mutations : fiches et familles, puis événements datés.
 #[derive(async_graphql::MergedObject, Default)]
-pub struct Mutation(MutationRoot, crate::events_api::EventMutation);
+pub struct Mutation(
+    MutationRoot,
+    crate::events_api::EventMutation,
+    crate::places_api::PlaceMutation,
+);
 
 pub type GenealogySchema = Schema<Query, Mutation, EmptySubscription>;
 
@@ -108,7 +112,9 @@ impl QueryRoot {
             .map(|person| PersonPayload::for_viewer(person, viewer)))
     }
 
-    #[graphql(complexity = "10 + 50 * child_complexity")]
+    // 50 résultats au plus ; coût par résultat modéré pour que la requête
+    // du frontend (dates et lieux de naissance et de décès) passe.
+    #[graphql(complexity = "10 + 20 * child_complexity")]
     async fn search_persons(
         &self,
         ctx: &Context<'_>,
@@ -737,7 +743,7 @@ pub struct PersonPayload {
 impl PersonPayload {
     /// L'identifiant du wizard auteur de la dernière modification n'est
     /// exposé qu'aux wizards habilités à lire les fiches privées.
-    fn for_viewer(person: Person, viewer: &Viewer) -> Self {
+    pub(crate) fn for_viewer(person: Person, viewer: &Viewer) -> Self {
         let mut payload = Self::from(person);
         if !viewer.can_read_private() {
             payload.updated_by = None;
@@ -961,6 +967,10 @@ mod tests {
             format!(r#"mutation {{ clearPersonEvent(personId: "{id}", kind: DEATH) }}"#),
             format!(r#"mutation {{ setMarriage(familyId: "{id}", input: {{place: "Lyon"}}) {{ id }} }}"#),
             format!(r#"mutation {{ clearMarriage(familyId: "{id}") }}"#),
+            r#"mutation { createPlace(input: {name: "Lyon"}) { id } }"#.to_string(),
+            format!(r#"mutation {{ updatePlace(id: "{id}", input: {{name: "Lyon"}}) {{ id }} }}"#),
+            format!(r#"mutation {{ mergePlaces(sourceId: "{id}", targetId: "{id}") {{ id }} }}"#),
+            r#"mutation { geocodePlace(query: "Lyon") { label } }"#.to_string(),
         ] {
             let response = run(&mutation, None).await;
             assert_eq!(
@@ -1012,13 +1022,37 @@ mod tests {
         assert!(is_limit_error(&run(&deep_ancestors, None).await));
     }
 
+    /// Page Lieux : 200 lieux avec coordonnées et compteurs.
+    #[tokio::test]
+    async fn index_des_lieux_accepte() {
+        let query = "{ places(search: \"\", limit: 200) { total entries { place { id name locality city county state country latitude longitude } births marriages deaths total } } }";
+        let response = run(query, None).await;
+        assert!(!is_limit_error(&response), "{:?}", response.errors);
+    }
+
+    /// Fiche d'un lieu : 200 événements avec les personnes concernées.
+    #[tokio::test]
+    async fn fiche_d_un_lieu_acceptee() {
+        let id = Uuid::new_v4();
+        let ev = "{ date { display phrase year } place { id name } }";
+        let summary = format!("id firstName surname surnamePrefix sex public birth {ev} death {ev}");
+        let place = "id name locality city county state country latitude longitude coordinatesSource externalRef mapUrl notes";
+        let query = format!(
+            r#"{{ place(id: "{id}") {{ place {{ {place} }} births marriages deaths total
+                events {{ kind date {{ display phrase year }} persons {{ {summary} }} }} }} geocoderEnabled }}"#
+        );
+        let response = run(&query, None).await;
+        assert!(!is_limit_error(&response), "{:?}", response.errors);
+    }
+
     /// Requête exacte de l'onglet Famille et de l'onglet Événements.
     #[tokio::test]
     async fn famille_avec_dates_et_sources_acceptee() {
         let id = Uuid::new_v4();
-        let brief = "date { display phrase year } place";
+        let brief = "date { display phrase year } place { id name }";
         let summary = format!("id firstName surname surnamePrefix sex public birth {{ {brief} }} death {{ {brief} }}");
-        let full = format!("id {brief} notes sources {{ id title author publicationInfo repository notes }}");
+        let place = "id name locality city county state country latitude longitude coordinatesSource externalRef mapUrl notes";
+        let full = format!("id date {{ display phrase year }} place {{ {place} }} notes sources {{ id title author publicationInfo repository notes }}");
         let query = format!(
             r#"{{ family(personId: "{id}") {{ parents {{ {summary} }} siblings {{ {summary} }}
                 unions {{ familyId marriage {{ {full} }} spouse {{ {summary} }} children {{ {summary} }} }} }} }}"#
@@ -1031,7 +1065,8 @@ mod tests {
     async fn arbre_et_recherche_avec_dates_acceptes() {
         // Requêtes du frontend avec naissance et décès sur chaque personne.
         let id = Uuid::new_v4();
-        let ev = "{ date { display year } place }";
+        // Fragments exacts du frontend (lib/api.ts).
+        let ev = "{ date { display phrase year } place { id name } }";
         for query in [
             format!(r#"{{ pedigree(personId: "{id}", generations: 4) {{ sosa generation person {{ id firstName surname surnamePrefix sex public birth {ev} death {ev} }} }} }}"#),
             format!(r#"{{ searchPersons(surname: "x", firstName: "") {{ id firstName surname surnamePrefix sex public birth {ev} death {ev} }} }}"#),

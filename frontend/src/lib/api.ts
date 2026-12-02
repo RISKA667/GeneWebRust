@@ -1,6 +1,11 @@
 import { graphqlRequest } from "./graphqlClient";
 import type {
   EventInput,
+  GeocodeCandidate,
+  Place,
+  PlaceDetails,
+  PlaceIndexEntry,
+  PlaceInput,
   EventSummary,
   PedigreeEntry,
   PersonDetails,
@@ -9,9 +14,13 @@ import type {
   RelationshipPayload,
 } from "../types/graphql";
 
-const BRIEF_EVENT = "date { display phrase year } place";
+/** Champs d'un lieu pour les listes (index, suggestions). */
+const PLACE_BRIEF = "id name locality city county state country latitude longitude";
+/** Tous les champs d'un lieu (fiche, édition). */
+const PLACE = `${PLACE_BRIEF} coordinatesSource externalRef mapUrl notes`;
+const BRIEF_EVENT = "date { display phrase year } place { id name }";
 const SUMMARY = `id firstName surname surnamePrefix sex public birth { ${BRIEF_EVENT} } death { ${BRIEF_EVENT} }`;
-const FULL_EVENT = `id ${BRIEF_EVENT} notes sources { id title author publicationInfo repository notes }`;
+const FULL_EVENT = `id date { display phrase year } place { ${PLACE} } notes sources { id title author publicationInfo repository notes }`;
 
 export async function searchPersons(surname: string, firstName: string) {
   const data = await graphqlRequest<{ searchPersons: PersonSummary[] }>({
@@ -92,7 +101,8 @@ export async function setPrivacy(id: string, isPublic: boolean) {
 function cleanInput(input: EventInput) {
   return {
     date: input.date.trim() || null,
-    place: input.place.trim() || null,
+    placeId: input.placeId,
+    place: input.placeId ? null : input.place.trim() || null,
     notes: input.notes.trim() || null,
     sources: input.sources
       .filter((s) => s.title.trim())
@@ -154,10 +164,111 @@ export function agree(sex: PersonSummary["sex"], masculine: string, feminine: st
 /** « née le 12 mars 1850 à Lyon » (sans majuscule initiale). */
 export function eventSentence(verb: string, event: EventSummary | null | undefined) {
   if (!event || (!event.date && !event.place)) return "";
-  return [verb, event.date?.phrase, event.place ? `à ${event.place}` : ""].filter(Boolean).join(" ");
+  return [verb, event.date?.phrase, event.place ? `à ${event.place.name}` : ""].filter(Boolean).join(" ");
 }
 
 /** Nom affiché : « Prénom de NOM ». */
 export function fullName(p: Pick<PersonSummary, "firstName" | "surname" | "surnamePrefix">) {
   return [p.firstName, p.surnamePrefix, p.surname].filter(Boolean).join(" ");
+}
+
+// ------------------------------------------------------------------ Lieux
+
+export async function getPlaces(search: string, limit = 200, offset = 0) {
+  const data = await graphqlRequest<{ places: { total: number; entries: PlaceIndexEntry[] } }>({
+    query: `query Places($s: String!, $l: Int!, $o: Int!) {
+      places(search: $s, limit: $l, offset: $o) {
+        total entries { place { ${PLACE_BRIEF} } births marriages deaths total }
+      }
+    }`,
+    variables: { s: search, l: limit, o: offset },
+  });
+  return data.places;
+}
+
+export async function getPlace(id: string) {
+  const data = await graphqlRequest<{ place: PlaceDetails | null; geocoderEnabled: boolean }>({
+    query: `query Place($id: ID!) {
+      place(id: $id) {
+        place { ${PLACE} } births marriages deaths total
+        events { kind date { display phrase year } persons { ${SUMMARY} } }
+      }
+      geocoderEnabled
+    }`,
+    variables: { id },
+  });
+  return data;
+}
+
+function cleanPlace(input: PlaceInput) {
+  const text = (v?: string | null) => v?.trim() || null;
+  return {
+    name: input.name.trim(),
+    locality: text(input.locality),
+    city: text(input.city),
+    county: text(input.county),
+    state: text(input.state),
+    country: text(input.country),
+    latitude: input.latitude ?? null,
+    longitude: input.longitude ?? null,
+    coordinatesSource: input.latitude == null ? null : input.coordinatesSource ?? "MANUAL",
+    externalRef: text(input.externalRef),
+    notes: text(input.notes),
+  };
+}
+
+export async function updatePlace(id: string, input: PlaceInput) {
+  const data = await graphqlRequest<{ updatePlace: Place }>({
+    query: `mutation UpdatePlace($id: ID!, $i: PlaceInput!) { updatePlace(id: $id, input: $i) { ${PLACE} } }`,
+    variables: { id, i: cleanPlace(input) },
+  });
+  return data.updatePlace;
+}
+
+export async function mergePlaces(sourceId: string, targetId: string) {
+  const data = await graphqlRequest<{ mergePlaces: Place }>({
+    query: `mutation Merge($s: ID!, $t: ID!) { mergePlaces(sourceId: $s, targetId: $t) { id } }`,
+    variables: { s: sourceId, t: targetId },
+  });
+  return data.mergePlaces;
+}
+
+export async function geocodePlace(query: string) {
+  const data = await graphqlRequest<{ geocodePlace: GeocodeCandidate[] }>({
+    query: `mutation Geocode($q: String!) {
+      geocodePlace(query: $q) { label latitude longitude locality city county state country externalRef }
+    }`,
+    variables: { q: query },
+  });
+  return data.geocodePlace;
+}
+
+/** Composantes d'un lieu absentes de son nom (« Isère · France »). */
+export function placeDetails(place: Pick<Place, "name" | "locality" | "city" | "county" | "state" | "country">) {
+  const name = place.name.toLowerCase();
+  return [place.locality, place.city, place.county, place.state, place.country]
+    .filter((part): part is string => !!part && !name.includes(part.toLowerCase()))
+    .filter((part, i, all) => all.indexOf(part) === i)
+    .join(" · ");
+}
+
+const coordinate = new Intl.NumberFormat("fr-FR", { minimumFractionDigits: 6, maximumFractionDigits: 6 });
+
+/** « 45,757814° N · 4,832011° E » (6 décimales, ≈ 10 cm). */
+export function formatCoordinates(latitude: number, longitude: number) {
+  const lat = `${coordinate.format(Math.abs(latitude))}° ${latitude >= 0 ? "N" : "S"}`;
+  const lon = `${coordinate.format(Math.abs(longitude))}° ${longitude >= 0 ? "E" : "O"}`;
+  return `${lat} · ${lon}`;
+}
+
+/** « 4 naissances · 3 mariages · 2 décès ». */
+export function countsLabel(c: { births: number; marriages: number; deaths: number }) {
+  const part = (n: number, one: string, many: string) => (n ? `${n} ${n > 1 ? many : one}` : "");
+  return [
+    part(c.births, "naissance", "naissances"),
+    part(c.marriages, "mariage", "mariages"),
+    part(c.deaths, "décès", "décès"),
+  ]
+    .filter(Boolean)
+    .join(" · ") || "Aucun événement";
 }

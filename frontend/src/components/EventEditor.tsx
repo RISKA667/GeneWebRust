@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { EventDetails, EventInput, SourceInput } from "../types/graphql";
 import { CloseIcon } from "./Icons";
+import PlacePicker, { type PlaceChoice } from "./PlacePicker";
 
 interface EventEditorProps {
   title: string;
@@ -15,7 +16,10 @@ const EMPTY_SOURCE: SourceInput = { title: "", publicationInfo: "", repository: 
 /** Formulaire d'un événement : date en texte libre, lieu, notes, sources. */
 export default function EventEditor({ title, initial, onSave, onDelete, onCancel }: EventEditorProps) {
   const [date, setDate] = useState(initial?.date?.display ?? "");
-  const [place, setPlace] = useState(initial?.place ?? "");
+  const [place, setPlace] = useState<PlaceChoice>({
+    place: initial?.place ?? null,
+    text: initial?.place?.name ?? "",
+  });
   const [notes, setNotes] = useState(initial?.notes ?? "");
   const [sources, setSources] = useState<SourceInput[]>(
     initial?.sources.map((s) => ({
@@ -48,7 +52,9 @@ export default function EventEditor({ title, initial, onSave, onDelete, onCancel
       className="editor"
       onSubmit={(e) => {
         e.preventDefault();
-        void run(() => onSave({ date, place, notes, sources }));
+        void run(() =>
+          onSave({ date, placeId: place.place?.id ?? null, place: place.text, notes, sources }),
+        );
       }}
     >
       <h3>{title}</h3>
@@ -62,15 +68,10 @@ export default function EventEditor({ title, initial, onSave, onDelete, onCancel
             autoComplete="off"
           />
         </label>
-        <label className="field">
+        <div className="field">
           <span>Lieu</span>
-          <input
-            value={place}
-            onChange={(e) => setPlace(e.target.value)}
-            placeholder="Commune, département, pays"
-            autoComplete="off"
-          />
-        </label>
+          <PlacePicker value={place} onChange={setPlace} />
+        </div>
         <label className="field">
           <span>Notes</span>
           <textarea value={notes} onChange={(e) => setNotes(e.target.value)} rows={2} />

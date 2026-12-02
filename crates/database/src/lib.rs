@@ -11,8 +11,13 @@ use uuid::Uuid;
 
 pub mod auth_store;
 pub mod events;
+pub mod places;
 
 pub use auth_store::{RateCounter, SessionStore, WizardRecord, WizardRepository};
+pub use places::{
+    Coordinates, CoordinatesSource, PlaceDraft, PlaceEvent, PlaceIndexEntry, PlaceRecord, PlaceRef,
+    PlaceRepository, PlaceUsage,
+};
 pub use events::{
     EventDraft, EventKind, EventOwner, EventRecord, EventRepository, SourceDraft, SourceRecord,
 };
@@ -310,7 +315,7 @@ fn row_to_person(row: &sqlx::postgres::PgRow) -> Person {
 
 /// Neutralise les jokers `%` et `_` saisis par l'utilisateur dans un motif
 /// `ILIKE` (sinon « % » suffirait à lister toute la base).
-fn escape_like(input: &str) -> String {
+pub(crate) fn escape_like(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for c in input.chars() {
         if matches!(c, '\\' | '%' | '_') {

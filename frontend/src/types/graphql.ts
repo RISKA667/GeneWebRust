@@ -9,9 +9,78 @@ export interface DateSummary {
   year: number;
 }
 
+export interface PlaceSummary {
+  id: string;
+  name: string;
+}
+
+export type CoordinatesSource = "MANUAL" | "NOMINATIM";
+
+export interface Place extends PlaceSummary {
+  locality: string | null;
+  city: string | null;
+  county: string | null;
+  state: string | null;
+  country: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  coordinatesSource: CoordinatesSource | null;
+  externalRef: string | null;
+  mapUrl: string | null;
+  notes: string | null;
+}
+
+export interface PlaceCounts {
+  births: number;
+  marriages: number;
+  deaths: number;
+  total: number;
+}
+
+export interface PlaceIndexEntry extends PlaceCounts {
+  place: Place;
+}
+
+export interface PlaceEvent {
+  kind: "BIRTH" | "MARRIAGE" | "DEATH";
+  date: DateSummary | null;
+  persons: PersonSummary[];
+}
+
+export interface PlaceDetails extends PlaceCounts {
+  place: Place;
+  events: PlaceEvent[];
+}
+
+export interface GeocodeCandidate {
+  label: string;
+  latitude: number;
+  longitude: number;
+  locality: string | null;
+  city: string | null;
+  county: string | null;
+  state: string | null;
+  country: string | null;
+  externalRef: string | null;
+}
+
+export interface PlaceInput {
+  name: string;
+  locality?: string | null;
+  city?: string | null;
+  county?: string | null;
+  state?: string | null;
+  country?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  coordinatesSource?: CoordinatesSource | null;
+  externalRef?: string | null;
+  notes?: string | null;
+}
+
 export interface EventSummary {
   date: DateSummary | null;
-  place: string | null;
+  place: PlaceSummary | null;
 }
 
 export interface Source {
@@ -57,6 +126,9 @@ export interface SourceInput {
 
 export interface EventInput {
   date: string;
+  /** Lieu existant choisi dans la liste (prioritaire sur `place`). */
+  placeId: string | null;
+  /** Nom saisi : lieu existant s'il est unique, sinon nouveau lieu. */
   place: string;
   notes: string;
   sources: SourceInput[];

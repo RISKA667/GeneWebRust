@@ -6,6 +6,8 @@ import { useRoute } from "./lib/router";
 import { SessionContext } from "./lib/session";
 import HomePage from "./pages/HomePage";
 import PersonPage from "./pages/PersonPage";
+import PlacePage from "./pages/PlacePage";
+import PlacesPage from "./pages/PlacesPage";
 
 export default function App() {
   const route = useRoute();
@@ -43,6 +45,10 @@ export default function App() {
       <main className="page" key={version}>
         {route.name === "person" ? (
           <PersonPage id={route.id} tab={route.tab} />
+        ) : route.name === "places" ? (
+          <PlacesPage search={route.search} />
+        ) : route.name === "place" ? (
+          <PlacePage id={route.id} />
         ) : (
           <HomePage surname={route.surname} firstName={route.firstName} />
         )}

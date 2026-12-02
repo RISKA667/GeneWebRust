@@ -1,7 +1,9 @@
 mod auth_routes;
 mod config;
 mod events_api;
+mod geocoder;
 mod graphql;
+mod places_api;
 mod rest;
 mod security;
 mod tree;
@@ -59,7 +61,17 @@ async fn main() -> Result<()> {
     )
     .await?;
 
-    let schema = schema_builder(&config).data(db.clone()).finish();
+    let geocoder = match &config.geocoder_url {
+        Some(url) => {
+            tracing::info!("géocodage activé : {url}");
+            Some(Arc::new(geocoder::Geocoder::new(url, &config.geocoder_user_agent)?))
+        }
+        None => None,
+    };
+    let schema = schema_builder(&config)
+        .data(db.clone())
+        .data(places_api::GeocoderHandle(geocoder))
+        .finish();
     let state = AppState {
         sessions: SessionStore::new(db.redis.clone(), config.session_ttl_seconds),
         counter: RateCounter::new(db.redis.clone()),

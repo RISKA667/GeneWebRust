@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { navigate, searchHref, splitQuery } from "../lib/router";
 import { useSession } from "../lib/session";
-import { BrandMark, SearchIcon } from "./Icons";
+import { BrandMark, PinIcon, SearchIcon } from "./Icons";
 
 function roleLabel(isAdmin: boolean, canWrite: boolean, canReadPrivate: boolean) {
   if (isAdmin) return "Administrateur";
@@ -38,6 +38,11 @@ export default function NavBar() {
         <a href="#/" className="brand" aria-label="Roglo, accueil">
           <BrandMark />
           <span>Roglo</span>
+        </a>
+
+        <a href="#/lieux" className="nav-link">
+          <PinIcon width={17} height={17} />
+          <span>Lieux</span>
         </a>
 
         <form className="nav-search" role="search" onSubmit={submit}>
