@@ -231,9 +231,9 @@ export default function PersonDetails({ personId }: PersonDetailsProps) {
 
 function translateSex(sex: PersonDetailsType["sex"]) {
   switch (sex) {
-    case "Male":
+    case "MALE":
       return "Homme";
-    case "Female":
+    case "FEMALE":
       return "Femme";
     default:
       return "Inconnu";

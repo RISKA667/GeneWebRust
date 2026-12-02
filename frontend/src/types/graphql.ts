@@ -1,4 +1,5 @@
-export type Sex = "Male" | "Female" | "Unknown";
+// Valeurs de l'énumération GraphQL `SexGql` (async-graphql les expose en MAJUSCULES).
+export type Sex = "MALE" | "FEMALE" | "UNKNOWN";
 
 export interface PersonSummary {
   id: string;

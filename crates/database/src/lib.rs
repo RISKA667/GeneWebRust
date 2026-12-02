@@ -152,60 +152,9 @@ impl PersonRepository {
         }
         let previous_public = existing.as_ref().map(|p| p.public).unwrap_or(true);
 
-        let PersonUpdate {
-            first_name,
-            surname,
-            surname_prefix,
-            sex,
-            notes,
-            public,
-            updated_by,
-        } = updates;
-
-        let mut builder = QueryBuilder::<Postgres>::new("UPDATE persons SET ");
-        let mut separated = builder.separated(", ");
-
-        if let Some(value) = first_name {
-            separated.push("first_name = ");
-            separated.push_bind(value);
-        }
-        if let Some(value) = surname {
-            separated.push("surname = ");
-            separated.push_bind(value);
-        }
-        if let Some(prefix_option) = surname_prefix {
-            separated.push("surname_prefix = ");
-            match prefix_option {
-                Some(prefix) => separated.push_bind(prefix),
-                None => separated.push("NULL"),
-            };
-        }
-        if let Some(sex) = sex {
-            separated.push("sex = ");
-            separated.push_bind(format!("{:?}", sex));
-        }
-        if let Some(notes_option) = notes {
-            separated.push("notes = ");
-            match notes_option {
-                Some(notes) => separated.push_bind(notes),
-                None => separated.push("NULL"),
-            };
-        }
-        if let Some(public) = public {
-            separated.push("public = ");
-            separated.push_bind(public);
-        }
-        if let Some(wizard) = updated_by {
-            separated.push("updated_by = ");
-            separated.push_bind(wizard.0);
-        }
-        separated.push("updated_at = NOW()");
-
-        builder.push(" WHERE id = ");
-        builder.push_bind(id.0);
-        builder.push(
-            " RETURNING id, first_name, surname, surname_prefix, sex, public, notes, created_at, updated_at, updated_by",
-        );
+        let public = updates.public;
+        let updated_by = updates.updated_by;
+        let mut builder = person_update_query(id, &updates);
 
         let row = builder
             .build()
@@ -403,8 +352,7 @@ impl FamilyRepository {
 
         tx.commit().await?;
 
-        self.link_family_edges(&draft.children, draft.father_id, draft.mother_id)
-            .await?;
+        self.sync_children_edges(&draft.children).await?;
 
         self.find_by_id(draft.id)
             .await?
@@ -432,74 +380,33 @@ impl FamilyRepository {
         let Some(existing) = self.find_by_id(id).await? else {
             return Ok(None);
         };
-        // Parents effectifs après la mise à jour : ceux fournis, sinon ceux déjà
-        // enregistrés. Sans cela, ajouter un enfant seul ne créait aucun lien.
-        let (father_for_edges, mother_for_edges) =
-            effective_parents(&existing, father_field, mother_field);
+        let parents_changed = father_field.is_some() || mother_field.is_some();
+        let to_resync = children_to_resync(
+            &existing.children,
+            children.as_deref(),
+            parents_changed,
+        );
 
         let mut tx = self.pool.postgres.begin().await?;
 
-        if father_field.is_some()
-            || mother_field.is_some()
-            || notes_field.is_some()
-            || public_field.is_some()
-        {
-            let mut builder = QueryBuilder::<Postgres>::new("UPDATE families SET ");
-            let mut separated = builder.separated(", ");
-
-            if let Some(ref father) = father_field {
-                separated.push("father_id = ");
-                match father {
-                    Some(fid) => separated.push_bind(fid.0),
-                    None => separated.push("NULL"),
-                };
-            }
-
-            if let Some(ref mother) = mother_field {
-                separated.push("mother_id = ");
-                match mother {
-                    Some(mid) => separated.push_bind(mid.0),
-                    None => separated.push("NULL"),
-                };
-            }
-
-            if let Some(ref notes) = notes_field {
-                separated.push("notes = ");
-                match notes {
-                    Some(text) => separated.push_bind(text),
-                    None => separated.push("NULL"),
-                };
-            }
-
-            if let Some(public) = public_field {
-                separated.push("public = ");
-                separated.push_bind(public);
-            }
-
-            separated.push("updated_at = NOW()");
-
-            builder.push(" WHERE id = ");
-            builder.push_bind(id.0);
+        if let Some(mut builder) = family_update_query(
+            id,
+            &father_field,
+            &mother_field,
+            &notes_field,
+            public_field,
+        ) {
             builder.build().execute(&mut *tx).await?;
         }
 
-        let parents_changed = father_field.is_some() || mother_field.is_some();
-        let children_to_link = if let Some(children) = children {
+        if let Some(children) = children {
             self.replace_children(&mut tx, id, &children).await?;
-            Some(children)
-        } else if parents_changed {
-            Some(self.fetch_children_inner(&mut tx, id).await?)
-        } else {
-            None
-        };
+        }
 
         // Neo4j n'est écrit qu'une fois PostgreSQL validé.
         tx.commit().await?;
 
-        if let Some(children) = children_to_link {
-            self.link_family_edges(&children, father_for_edges, mother_for_edges)
-                .await?;
-        }
+        self.sync_children_edges(&to_resync).await?;
 
         self.find_by_id(id).await
     }
@@ -631,36 +538,38 @@ impl FamilyRepository {
         Ok(())
     }
 
-    async fn link_family_edges(
-        &self,
-        children: &[PersonId],
-        father: Option<PersonId>,
-        mother: Option<PersonId>,
-    ) -> Result<()> {
+    /// Resynchronise dans Neo4j les liens `CHILD_OF` des enfants donnés à
+    /// partir de PostgreSQL (source de vérité) : crée les liens manquants et
+    /// supprime ceux qu'aucune famille ne justifie plus (enfant retiré,
+    /// parent remplacé ou effacé).
+    async fn sync_children_edges(&self, children: &[PersonId]) -> Result<()> {
         for child in children {
-            if let Some(father) = father {
-                self.link_child_parent(child, &father).await?;
-            }
-            if let Some(mother) = mother {
-                self.link_child_parent(child, &mother).await?;
-            }
+            let parents = self.parents_in_postgres(*child).await?;
+            sync_child_parent_edges(&self.pool.neo4j, *child, &parents).await?;
         }
         Ok(())
     }
 
-    async fn link_child_parent(
-        &self,
-        child: &PersonId,
-        parent: &PersonId,
-    ) -> Result<()> {
-        let cypher = query(
-            "MATCH (c:Person {id: $child}), (p:Person {id: $parent})
-             MERGE (c)-[:CHILD_OF]->(p)",
+    /// Parents d'une personne d'après toutes les familles où elle figure
+    /// comme enfant.
+    async fn parents_in_postgres(&self, child: PersonId) -> Result<Vec<PersonId>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT DISTINCT p.parent_id
+            FROM family_children fc
+            JOIN families f ON f.id = fc.family_id
+            CROSS JOIN LATERAL (VALUES (f.father_id), (f.mother_id)) AS p(parent_id)
+            WHERE fc.child_id = $1 AND p.parent_id IS NOT NULL
+            "#,
         )
-        .param("child", child.0.to_string())
-        .param("parent", parent.0.to_string());
-        self.pool.neo4j.run(cypher).await?;
-        Ok(())
+        .bind(child.0)
+        .fetch_all(&self.pool.postgres)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|row| PersonId(row.get::<Uuid, _>("parent_id")))
+            .collect())
     }
 
     async fn fetch_children(&self, family_id: FamilyId) -> Result<Vec<PersonId>> {
@@ -681,42 +590,166 @@ impl FamilyRepository {
             .map(|row| PersonId(row.get::<Uuid, _>("child_id")))
             .collect())
     }
-
-    async fn fetch_children_inner(
-        &self,
-        tx: &mut PgTx<'_>,
-        family_id: FamilyId,
-    ) -> Result<Vec<PersonId>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT child_id
-            FROM family_children
-            WHERE family_id = $1
-            ORDER BY child_order
-            "#,
-        )
-        .bind(family_id.0)
-        .fetch_all(&mut **tx)
-        .await?;
-
-        Ok(rows
-            .into_iter()
-            .map(|row| PersonId(row.get::<Uuid, _>("child_id")))
-            .collect())
-    }
 }
 
-/// Parents d'une famille après application d'une modification : un champ
-/// absent (`None`) conserve la valeur existante, `Some(None)` l'efface.
-fn effective_parents(
-    existing: &Family,
-    father: Option<Option<PersonId>>,
-    mother: Option<Option<PersonId>>,
-) -> (Option<PersonId>, Option<PersonId>) {
-    (
-        father.unwrap_or(existing.father),
-        mother.unwrap_or(existing.mother),
-    )
+/// Requête `UPDATE persons` pour les seuls champs fournis.
+///
+/// Les valeurs sont ajoutées sans séparateur (`push_bind_unseparated`) :
+/// `Separated::push` insère « , » avant chaque élément, ce qui produisait
+/// auparavant `first_name = , $1` et faisait échouer toute mise à jour.
+fn person_update_query(id: PersonId, u: &PersonUpdate) -> QueryBuilder<'static, Postgres> {
+    let mut builder = QueryBuilder::<Postgres>::new("UPDATE persons SET ");
+    let mut separated = builder.separated(", ");
+
+    if let Some(value) = &u.first_name {
+        separated.push("first_name = ");
+        separated.push_bind_unseparated(value.clone());
+    }
+    if let Some(value) = &u.surname {
+        separated.push("surname = ");
+        separated.push_bind_unseparated(value.clone());
+    }
+    if let Some(prefix_option) = &u.surname_prefix {
+        separated.push("surname_prefix = ");
+        match prefix_option {
+            Some(prefix) => separated.push_bind_unseparated(prefix.clone()),
+            None => separated.push_unseparated("NULL"),
+        };
+    }
+    if let Some(sex) = u.sex {
+        separated.push("sex = ");
+        separated.push_bind_unseparated(format!("{:?}", sex));
+    }
+    if let Some(notes_option) = &u.notes {
+        separated.push("notes = ");
+        match notes_option {
+            Some(notes) => separated.push_bind_unseparated(notes.clone()),
+            None => separated.push_unseparated("NULL"),
+        };
+    }
+    if let Some(public) = u.public {
+        separated.push("public = ");
+        separated.push_bind_unseparated(public);
+    }
+    if let Some(wizard) = u.updated_by {
+        separated.push("updated_by = ");
+        separated.push_bind_unseparated(wizard.0);
+    }
+    separated.push("updated_at = NOW()");
+
+    builder.push(" WHERE id = ");
+    builder.push_bind(id.0);
+    builder.push(
+        " RETURNING id, first_name, surname, surname_prefix, sex, public, notes, created_at, updated_at, updated_by",
+    );
+    builder
+}
+
+/// Requête `UPDATE families` pour les seuls champs fournis, ou `None` si
+/// aucune colonne de `families` ne change (cas d'une modification des seuls
+/// enfants).
+fn family_update_query(
+    id: FamilyId,
+    father: &Option<Option<PersonId>>,
+    mother: &Option<Option<PersonId>>,
+    notes: &Option<Option<String>>,
+    public: Option<bool>,
+) -> Option<QueryBuilder<'static, Postgres>> {
+    if father.is_none() && mother.is_none() && notes.is_none() && public.is_none() {
+        return None;
+    }
+    let mut builder = QueryBuilder::<Postgres>::new("UPDATE families SET ");
+    let mut separated = builder.separated(", ");
+
+    if let Some(father) = father {
+        separated.push("father_id = ");
+        match father {
+            Some(fid) => separated.push_bind_unseparated(fid.0),
+            None => separated.push_unseparated("NULL"),
+        };
+    }
+    if let Some(mother) = mother {
+        separated.push("mother_id = ");
+        match mother {
+            Some(mid) => separated.push_bind_unseparated(mid.0),
+            None => separated.push_unseparated("NULL"),
+        };
+    }
+    if let Some(notes) = notes {
+        separated.push("notes = ");
+        match notes {
+            Some(text) => separated.push_bind_unseparated(text.clone()),
+            None => separated.push_unseparated("NULL"),
+        };
+    }
+    if let Some(public) = public {
+        separated.push("public = ");
+        separated.push_bind_unseparated(public);
+    }
+    separated.push("updated_at = NOW()");
+
+    builder.push(" WHERE id = ");
+    builder.push_bind(id.0);
+    Some(builder)
+}
+
+/// Enfants dont les liens de parenté doivent être resynchronisés après une
+/// modification de famille : anciens et nouveaux enfants si la liste change
+/// (un enfant retiré doit perdre ses liens), tous les enfants actuels si un
+/// parent change. Sans doublon, dans l'ordre de première apparition.
+fn children_to_resync(
+    existing: &[PersonId],
+    new_children: Option<&[PersonId]>,
+    parents_changed: bool,
+) -> Vec<PersonId> {
+    let mut result: Vec<PersonId> = Vec::new();
+    let mut push_all = |ids: &[PersonId]| {
+        for id in ids {
+            if !result.contains(id) {
+                result.push(*id);
+            }
+        }
+    };
+    if new_children.is_some() || parents_changed {
+        push_all(existing);
+    }
+    if let Some(new_children) = new_children {
+        push_all(new_children);
+    }
+    result
+}
+
+/// Aligne les liens `CHILD_OF` sortants de `child` sur la liste `parents` :
+/// supprime les liens vers d'autres personnes, crée ceux qui manquent.
+pub async fn sync_child_parent_edges(
+    graph: &Graph,
+    child: PersonId,
+    parents: &[PersonId],
+) -> Result<()> {
+    let parent_ids: Vec<String> = parents.iter().map(|p| p.0.to_string()).collect();
+    graph
+        .run(
+            query(
+                "MATCH (c:Person {id: $child})-[r:CHILD_OF]->(p:Person)
+                 WHERE NOT p.id IN $parents
+                 DELETE r",
+            )
+            .param("child", child.0.to_string())
+            .param("parents", parent_ids.clone()),
+        )
+        .await?;
+    graph
+        .run(
+            query(
+                "UNWIND $parents AS pid
+                 MATCH (c:Person {id: $child}), (p:Person {id: pid})
+                 MERGE (c)-[:CHILD_OF]->(p)",
+            )
+            .param("child", child.0.to_string())
+            .param("parents", parent_ids),
+        )
+        .await?;
+    Ok(())
 }
 
 fn row_to_family(row: &sqlx::postgres::PgRow, children: Vec<PersonId>) -> Family {
@@ -742,54 +775,102 @@ fn row_to_family(row: &sqlx::postgres::PgRow, children: Vec<PersonId>) -> Family
 mod tests {
     use super::*;
 
-    fn family(father: Option<PersonId>, mother: Option<PersonId>) -> Family {
-        let now = chrono::Utc::now().naive_utc();
-        Family {
-            id: FamilyId(Uuid::new_v4()),
-            father,
-            mother,
-            children: Vec::new(),
-            marriage: None,
-            divorce: None,
-            other_events: Vec::new(),
+    fn ids(n: usize) -> Vec<PersonId> {
+        (0..n).map(|_| PersonId(Uuid::new_v4())).collect()
+    }
+
+    #[test]
+    fn rien_a_resynchroniser_si_seules_les_notes_changent() {
+        let existing = ids(2);
+        assert!(children_to_resync(&existing, None, false).is_empty());
+    }
+
+    /// `addFamilyChild` : anciens enfants + nouvel enfant.
+    #[test]
+    fn ajout_d_enfant() {
+        let existing = ids(2);
+        let mut new = existing.clone();
+        let added = PersonId(Uuid::new_v4());
+        new.push(added);
+        assert_eq!(
+            children_to_resync(&existing, Some(&new), false),
+            vec![existing[0], existing[1], added]
+        );
+    }
+
+    /// `removeFamilyChild` : l'enfant retiré doit être resynchronisé pour
+    /// perdre ses liens vers les parents de la famille.
+    #[test]
+    fn retrait_d_enfant() {
+        let existing = ids(3);
+        let new = vec![existing[0], existing[2]];
+        let resync = children_to_resync(&existing, Some(&new), false);
+        assert!(resync.contains(&existing[1]));
+        assert_eq!(resync.len(), 3);
+    }
+
+    /// Changement de parent : tous les enfants actuels sont concernés.
+    #[test]
+    fn changement_de_parent() {
+        let existing = ids(2);
+        assert_eq!(children_to_resync(&existing, None, true), existing);
+    }
+    fn no_person_changes() -> PersonUpdate {
+        PersonUpdate {
+            first_name: None,
+            surname: None,
+            surname_prefix: None,
+            sex: None,
             notes: None,
-            sources: Vec::new(),
-            public: true,
-            created_at: now,
-            updated_at: now,
+            public: None,
+            updated_by: None,
         }
     }
 
-    fn pid() -> PersonId {
-        PersonId(Uuid::new_v4())
-    }
-
-    /// Cas de `addFamilyChild` : seuls les enfants changent, les liens doivent
-    /// pointer vers les parents déjà enregistrés.
     #[test]
-    fn ajout_enfant_conserve_les_parents_existants() {
-        let (f, m) = (pid(), pid());
-        let existing = family(Some(f), Some(m));
-        assert_eq!(effective_parents(&existing, None, None), (Some(f), Some(m)));
-    }
-
-    #[test]
-    fn nouveau_parent_remplace_l_ancien() {
-        let (f, m, f2) = (pid(), pid(), pid());
-        let existing = family(Some(f), Some(m));
+    fn requete_de_confidentialite_bien_formee() {
+        let id = PersonId(Uuid::new_v4());
+        let update = PersonUpdate {
+            public: Some(false),
+            ..no_person_changes()
+        };
+        let builder = person_update_query(id, &update);
         assert_eq!(
-            effective_parents(&existing, Some(Some(f2)), None),
-            (Some(f2), Some(m))
+            builder.sql(),
+            "UPDATE persons SET public = $1, updated_at = NOW() WHERE id = $2 RETURNING id, first_name, surname, surname_prefix, sex, public, notes, created_at, updated_at, updated_by"
         );
     }
 
     #[test]
-    fn parent_efface_explicitement() {
-        let (f, m) = (pid(), pid());
-        let existing = family(Some(f), Some(m));
+    fn requete_personne_plusieurs_champs_et_null() {
+        let id = PersonId(Uuid::new_v4());
+        let update = PersonUpdate {
+            first_name: Some("Jean".into()),
+            surname_prefix: Some(None),
+            sex: Some(Sex::Male),
+            ..no_person_changes()
+        };
+        let builder = person_update_query(id, &update);
+        assert!(builder.sql().starts_with(
+            "UPDATE persons SET first_name = $1, surname_prefix = NULL, sex = $2, updated_at = NOW() WHERE id = $3"
+        ), "{}", builder.sql());
+    }
+
+    #[test]
+    fn requete_famille_changement_de_pere_et_mere_effacee() {
+        let id = FamilyId(Uuid::new_v4());
+        let father = Some(Some(PersonId(Uuid::new_v4())));
+        let builder =
+            family_update_query(id, &father, &Some(None), &None, Some(true)).unwrap();
         assert_eq!(
-            effective_parents(&existing, None, Some(None)),
-            (Some(f), None)
+            builder.sql(),
+            "UPDATE families SET father_id = $1, mother_id = NULL, public = $2, updated_at = NOW() WHERE id = $3"
         );
+    }
+
+    #[test]
+    fn pas_de_requete_famille_si_seuls_les_enfants_changent() {
+        let id = FamilyId(Uuid::new_v4());
+        assert!(family_update_query(id, &None, &None, &None, None).is_none());
     }
 }

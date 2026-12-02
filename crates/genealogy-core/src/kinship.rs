@@ -159,40 +159,100 @@ impl<'a, Id: Copy + Eq + Hash> Kinship<'a, Id> {
     }
 
     fn inbreeding(&mut self, id: Id) -> Result<f64, PedigreeError<Id>> {
-        if let Some(&f) = self.inbreeding.get(&id) {
-            return Ok(f);
-        }
-        let parents = self.parents(id)?;
-        let f = match parents {
-            [p1, p2] => self.kinship(*p1, *p2)?,
-            _ => 0.0,
-        };
-        self.inbreeding.insert(id, f);
-        Ok(f)
+        self.solve(Task::Inbreeding(id))?;
+        Ok(self.inbreeding[&id])
     }
 
     fn kinship(&mut self, a: Id, b: Id) -> Result<f64, PedigreeError<Id>> {
-        if a == b {
-            return Ok((1.0 + self.inbreeding(a)?) / 2.0);
-        }
-        if let Some(&v) = self.phi.get(&(a, b)) {
-            return Ok(v);
-        }
-        // On développe l'individu de rang le plus élevé : il ne peut pas être
-        // un ancêtre de l'autre.
-        let (younger, other) = if self.rank(a)? >= self.rank(b)? {
-            (a, b)
-        } else {
-            (b, a)
-        };
-        let mut value = 0.0;
-        for &p in self.parents(younger)? {
-            value += self.kinship(p, other)? / 2.0;
-        }
-        self.phi.insert((a, b), value);
-        self.phi.insert((b, a), value);
-        Ok(value)
+        self.solve(Task::Kinship(a, b))?;
+        Ok(self.known_kinship(a, b).expect("coefficient calculé"))
     }
+
+    fn known_kinship(&self, a: Id, b: Id) -> Option<f64> {
+        if a == b {
+            self.inbreeding.get(&a).map(|f| (1.0 + f) / 2.0)
+        } else {
+            self.phi.get(&(a, b)).copied()
+        }
+    }
+
+    /// Évalue un coefficient avec une pile explicite (sur le tas) plutôt que
+    /// par récursion : la profondeur de l'ascendance n'est pas bornée, et un
+    /// débordement de la pile d'appel ferait tomber tout le processus.
+    ///
+    /// Chaque tâche n'est résolue qu'une fois ses dépendances connues ; les
+    /// dépendances portent sur des individus de rang inférieur (ou sur le
+    /// même individu via `F`, qui dépend de ses parents), donc la boucle
+    /// termine.
+    fn solve(&mut self, root: Task<Id>) -> Result<(), PedigreeError<Id>> {
+        let mut stack = vec![root];
+        while let Some(&task) = stack.last() {
+            match task {
+                Task::Inbreeding(x) => {
+                    if self.inbreeding.contains_key(&x) {
+                        stack.pop();
+                        continue;
+                    }
+                    match *self.parents(x)? {
+                        [p1, p2] => match self.known_kinship(p1, p2) {
+                            Some(phi) => {
+                                self.inbreeding.insert(x, phi);
+                                stack.pop();
+                            }
+                            None => stack.push(Task::Kinship(p1, p2)),
+                        },
+                        _ => {
+                            self.inbreeding.insert(x, 0.0);
+                            stack.pop();
+                        }
+                    }
+                }
+                Task::Kinship(a, b) if a == b => {
+                    if self.inbreeding.contains_key(&a) {
+                        stack.pop();
+                    } else {
+                        stack.push(Task::Inbreeding(a));
+                    }
+                }
+                Task::Kinship(a, b) => {
+                    if self.phi.contains_key(&(a, b)) {
+                        stack.pop();
+                        continue;
+                    }
+                    // On développe l'individu de rang le plus élevé : il ne
+                    // peut pas être un ancêtre de l'autre.
+                    let (younger, other) = if self.rank(a)? >= self.rank(b)? {
+                        (a, b)
+                    } else {
+                        (b, a)
+                    };
+                    let mut value = 0.0;
+                    let mut missing = false;
+                    for &p in self.parents(younger)? {
+                        match self.known_kinship(p, other) {
+                            Some(v) => value += v / 2.0,
+                            None => {
+                                missing = true;
+                                stack.push(Task::Kinship(p, other));
+                            }
+                        }
+                    }
+                    if !missing {
+                        self.phi.insert((a, b), value);
+                        self.phi.insert((b, a), value);
+                        stack.pop();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Task<Id> {
+    Inbreeding(Id),
+    Kinship(Id, Id),
 }
 
 #[cfg(test)]
@@ -326,5 +386,24 @@ mod tests {
         p.add_parent(4, 2);
         p.add_parent(4, 3);
         assert_eq!(p.inbreeding(4), Err(PedigreeError::TooManyParents(4)));
+    }
+
+    /// Ascendance très profonde avec implexe : le calcul itératif ne doit pas
+    /// déborder la pile d'appel (ce qui ferait tomber le serveur).
+    #[test]
+    fn ascendance_tres_profonde_sans_debordement_de_pile() {
+        const GENERATIONS: u32 = 20_000;
+        // Deux lignées qui se marient entre elles à chaque génération.
+        let mut p = Pedigree::new();
+        for g in 1..GENERATIONS {
+            let (prev_a, prev_b) = (2 * (g - 1), 2 * (g - 1) + 1);
+            p.add_parent(2 * g, prev_a);
+            p.add_parent(2 * g, prev_b);
+            p.add_parent(2 * g + 1, prev_a);
+            p.add_parent(2 * g + 1, prev_b);
+        }
+        // Frères et sœurs répétés sur 20 000 générations : F tend vers 1.
+        let f = p.inbreeding(2 * (GENERATIONS - 1)).unwrap();
+        assert!(f > 0.999 && f <= 1.0, "F = {f}");
     }
 }

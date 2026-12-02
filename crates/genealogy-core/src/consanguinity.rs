@@ -8,10 +8,6 @@ use uuid::Uuid;
 
 use crate::kinship::Pedigree;
 
-/// Nombre maximal de générations chargées pour un calcul. Au-delà, les
-/// ancêtres sont considérés comme inconnus (borne de sécurité).
-pub const MAX_ANCESTOR_GENERATIONS: usize = 100;
-
 /// Calculateur de consanguinité : charge l'ascendance depuis Neo4j puis
 /// applique le calcul pur de [`crate::kinship`].
 pub struct ConsanguinityCalculator {
@@ -34,26 +30,26 @@ impl ConsanguinityCalculator {
         }
 
         let pedigree = self.load_pedigree(person_id).await?;
-        let coeff = pedigree
-            .inbreeding(person_id)
+        // Calcul CPU potentiellement long : hors des threads de l'exécuteur.
+        let coeff = tokio::task::spawn_blocking(move || pedigree.inbreeding(person_id))
+            .await?
             .map_err(|err| anyhow!(err.to_string()))?;
 
         self.cache.insert(person_id, coeff);
         Ok(coeff)
     }
 
-    /// Charge l'ascendance par vagues (une requête par génération), en ne
-    /// visitant chaque individu qu'une fois : pas d'énumération de chemins,
-    /// donc pas d'explosion combinatoire en cas d'implexe.
+    /// Charge toute l'ascendance, sans limite de générations, par vagues (une
+    /// requête par génération). Chaque individu n'est visité qu'une fois : pas
+    /// d'énumération de chemins, donc pas d'explosion combinatoire en cas
+    /// d'implexe, et la boucle termine même si les données contiennent un
+    /// cycle (signalé ensuite par le calcul).
     async fn load_pedigree(&self, root: PersonId) -> Result<Pedigree<PersonId>> {
         let mut pedigree = Pedigree::new();
         let mut visited: HashSet<PersonId> = HashSet::from([root]);
         let mut frontier = vec![root];
 
-        for _ in 0..MAX_ANCESTOR_GENERATIONS {
-            if frontier.is_empty() {
-                break;
-            }
+        while !frontier.is_empty() {
             let ids: Vec<String> = frontier.iter().map(|p| p.0.to_string()).collect();
             let cypher = query(
                 "UNWIND $ids AS cid

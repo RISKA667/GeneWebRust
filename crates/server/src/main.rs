@@ -2,7 +2,7 @@ use std::env;
 
 use anyhow::Result;
 use async_graphql::{
-    http::GraphQLPlaygroundConfig, Context, EmptySubscription, Enum, ID, InputObject, Object,
+    http::GraphQLPlaygroundConfig, Context, EmptySubscription, Enum, ID, InputObject, MaybeUndefined, Object,
     Schema, SimpleObject,
 };
 use async_graphql_axum::{GraphQLRequest, GraphQLResponse};
@@ -318,9 +318,9 @@ impl MutationRoot {
         let updates = PersonUpdate {
             first_name,
             surname,
-            surname_prefix,
+            surname_prefix: surname_prefix.into(),
             sex: sex.map(Into::into),
-            notes,
+            notes: notes.into(),
             public,
             updated_by: parse_optional_wizard_id(wizard_id)?,
         };
@@ -397,10 +397,10 @@ impl MutationRoot {
             .update(
                 FamilyId(parse_uuid(&id)?),
                 FamilyChanges {
-                    father_id: parse_nullable_person_id(input.father_id)?,
-                    mother_id: parse_nullable_person_id(input.mother_id)?,
+                    father_id: parse_nullable_person_id(input.father_id.into())?,
+                    mother_id: parse_nullable_person_id(input.mother_id.into())?,
                     children: child_ids,
-                    notes: input.notes,
+                    notes: input.notes.into(),
                     public: input.public,
                 },
             )
@@ -491,13 +491,16 @@ struct CreatePersonInput {
     wizard_id: Option<ID>,
 }
 
+/// Les champs effaçables utilisent `MaybeUndefined` : avec `Option<Option<T>>`,
+/// async-graphql confond `null` et champ absent, et il était impossible
+/// d'effacer une valeur.
 #[derive(InputObject)]
 struct UpdatePersonInput {
     first_name: Option<String>,
     surname: Option<String>,
-    surname_prefix: Option<Option<String>>,
+    surname_prefix: MaybeUndefined<String>,
     sex: Option<SexGql>,
-    notes: Option<Option<String>>,
+    notes: MaybeUndefined<String>,
     public: Option<bool>,
     wizard_id: Option<ID>,
 }
@@ -513,10 +516,10 @@ struct CreateFamilyInput {
 
 #[derive(InputObject)]
 struct UpdateFamilyInput {
-    father_id: Option<Option<ID>>,
-    mother_id: Option<Option<ID>>,
+    father_id: MaybeUndefined<ID>,
+    mother_id: MaybeUndefined<ID>,
     child_ids: Option<Vec<ID>>,
-    notes: Option<Option<String>>,
+    notes: MaybeUndefined<String>,
     public: Option<bool>,
 }
 
