@@ -153,9 +153,23 @@ export interface PersonFamily {
   siblings: PersonSummary[];
 }
 
+export interface RelationshipLink {
+  label: string;
+  sentence: string;
+  generationsFromPerson1: number;
+  generationsFromPerson2: number;
+  civilDegree: number;
+  canonicalDegree: number;
+  half: boolean;
+  commonAncestors: PersonSummary[];
+}
+
 export interface RelationshipPayload {
   degree: number;
   description: string;
+  label: string;
+  kinship: number | null;
   person1: string;
   person2: string;
+  links: RelationshipLink[];
 }

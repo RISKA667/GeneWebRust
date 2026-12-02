@@ -81,7 +81,13 @@ export async function getConsanguinity(id: string) {
 export async function getRelationship(a: string, b: string) {
   const data = await graphqlRequest<{ calculateRelationship: RelationshipPayload | null }>({
     query: `query Relationship($a: ID!, $b: ID!) {
-      calculateRelationship(person1Id: $a, person2Id: $b) { person1 person2 degree description }
+      calculateRelationship(person1Id: $a, person2Id: $b) {
+        person1 person2 degree description label kinship
+        links {
+          label sentence generationsFromPerson1 generationsFromPerson2 civilDegree canonicalDegree half
+          commonAncestors { id firstName surname surnamePrefix sex public }
+        }
+      }
     }`,
     variables: { a, b },
   });

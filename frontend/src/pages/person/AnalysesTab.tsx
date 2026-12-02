@@ -1,6 +1,11 @@
 import { useEffect, useState } from "react";
 import PersonPicker from "../../components/PersonPicker";
 import { fullName, getConsanguinity, getRelationship } from "../../lib/api";
+import { personHref } from "../../lib/router";
+
+function capitalize(text: string) {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
 import type { PersonDetails, PersonSummary, RelationshipPayload } from "../../types/graphql";
 
 /** Repères usuels du coefficient de consanguinité. */
@@ -96,14 +101,58 @@ export default function AnalysesTab({ person }: { person: PersonDetails }) {
           <p className="relation-result">Aucun lien trouvé dans l'arbre.</p>
         )}
         {other && relation && (
-          <div className="relation-result">
-            <span className="relation-degree">{relation.degree}</span>
-            <span>
-              <strong>{relation.description}</strong>
-              <span className="panel-subtitle">
-                {relation.degree} {relation.degree > 1 ? "liens" : "lien"} parent-enfant entre {person.firstName} et {other.firstName}
+          <div className="relation">
+            <div className="relation-result">
+              <span className="relation-degree" title="Degré civil">
+                {relation.degree}
               </span>
-            </span>
+              <span>
+                <strong className="relation-label">{capitalize(relation.label)}</strong>
+                <span className="panel-subtitle">{relation.description}.</span>
+              </span>
+            </div>
+            <dl className="relation-facts">
+              <div>
+                <dt>Degré civil</dt>
+                <dd>{relation.degree}</dd>
+              </div>
+              <div>
+                <dt>Degré canonique</dt>
+                <dd>{relation.links[0].canonicalDegree}</dd>
+              </div>
+              {relation.kinship !== null && (
+                <div>
+                  <dt>Coefficient de parenté</dt>
+                  <dd>{percent.format(relation.kinship)}</dd>
+                </div>
+              )}
+            </dl>
+            {relation.links[0].commonAncestors.length > 0 && (
+              <p className="relation-via">
+                Par {relation.links[0].commonAncestors.length > 1 ? "les ancêtres communs" : "l'ancêtre commun"}{" "}
+                {relation.links[0].commonAncestors.map((a, i) => (
+                  <span key={a.id}>
+                    {i > 0 && " et "}
+                    <a href={personHref(a.id)}>{fullName(a)}</a>
+                  </span>
+                ))}
+                {relation.links[0].half && " (demi-lien : deux unions différentes)"}.
+              </p>
+            )}
+            {relation.links.length > 1 && (
+              <div className="relation-more">
+                <h4>Autres liens (implexe)</h4>
+                <ul>
+                  {relation.links.slice(1).map((link, i) => (
+                    <li key={i}>
+                      {capitalize(link.label)} · degré {link.civilDegree}
+                      {link.commonAncestors.length > 0 &&
+                        ` · par ${link.commonAncestors.map((a) => fullName(a)).join(" et ")}`}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </div>
         )}
       </section>

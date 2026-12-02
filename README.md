@@ -18,38 +18,42 @@ Workspace Cargo (`Cargo.toml` racine) → 11 crates principales :
 | Crate | Rôle |
 | --- | --- |
 | `genealogy-types` | Types métiers (personnes, familles, événements, permissions…). |
-| `genealogy-core` | Algorithmes généalogiques (p. ex. calcul de consanguinité). |
-| `sosa` | Utilitaires de numérotation Sosa-Stradonitz. |
+| `genealogy-core` | Algorithmes : consanguinité (Meuwissen et Luo), coefficient de parenté, liens de parenté nommés en français. |
+| `sosa` | Numérotation de Sosa-Stradonitz (implexe, cycles, débordement gérés). |
 | `auth` | Mots de passe (Argon2id), jetons de session, règles d'accès (sans E/S). |
-| `database` | Accès PostgreSQL / Neo4j / Redis + dépôts (dont wizards et sessions). |
-| `gedcom` | Pont GEDCOM ↔️ modèles métiers. |
+| `database` | PostgreSQL (données et graphe de parenté en requêtes récursives) et Redis ; dépôts, import/export, migrations embarquées. |
+| `interchange` | Formats d’échange sans E/S : GEDCOM 5.5.1 (lecture, écriture) et GeneWeb `.gw` (lecture). |
 | `server` | API publique (Axum + async-graphql) + endpoints REST. |
 | `admin-portal` | Point d'entrée pour un futur panneau d’admin. |
-| `cli-tools` | Utilitaires CLI (ping DB, seed de données, création de wizards). |
+| `cli-tools` | CLI : migrations, comptes wizards, import GEDCOM et `.gw`, export GEDCOM. |
 | `plugins` | Contrats du système de plugins. |
-| `export` | Exports JSON/GEDCOM centralisés. |
 | `utils` | Initialisation du tracing & helpers partagés. |
 
 ## 🗄️ Stockage & accès aux données
 
-- **PostgreSQL** : tables `persons`, `families`, `events`, `places`, `sources`, etc. Migrations dans `crates/database/migrations/`, à appliquer dans l’ordre : `001_initial_schema.sql`, `002_dated_events.sql` (dates partielles ou approximatives, une naissance et un décès par personne, un mariage par famille, ordre des sources), `003_places.sql` (lieux identifiés : homonymes autorisés, coordonnées validées, origine des coordonnées).
-- **Neo4j** : stockage des graphes de parenté (`PersonRepository::create_neo4j_node`).  
+- **PostgreSQL** : seule source de vérité. Tables `persons`, `families`, `family_children`, `events`, `places`, `sources`, `event_sources`, `wizards`, `privacy_logs`. Le graphe de parenté est la vue `parent_links` (enfant → père, mère), parcourue par des requêtes récursives (`WITH RECURSIVE … UNION`) : implexe dédoublonné, pas de boucle sur un cycle, index suivis à chaque pas.
 - **Redis** (7.0 ou plus) : cache objet (`person:{uuid}`, TTL 1h), sessions des wizards et compteurs de limitation de débit.
 
-`DatabasePool` ouvre et partage les trois connexions, tandis que `PersonRepository` gère transactions, invalidation du cache et synchronisation Neo4j.
+Comme dans GeneWeb, une personne a au plus une famille de parents (index unique).
 
-## 🗄️ Migrations & SQLx
+Neo4j a été retiré : la double écriture PostgreSQL + Neo4j obligeait à synchroniser deux bases sans transaction commune. Les données Neo4j existantes ne sont plus utilisées.
 
-Pré-requis : un PostgreSQL accessible et `DATABASE_URL` configurée (`postgres://user:pass@hôte:5432/geneweb` par exemple).
+## 🗄️ Migrations
+
+Les migrations (`crates/database/migrations/`) sont embarquées dans les binaires :
 
 ```bash
-sqlx database create
-sqlx migrate run
-# Génère les métadonnées offline (si vous en avez besoin)
-SQLX_OFFLINE=true cargo sqlx prepare --workspace -- --all-targets
+export DATABASE_URL=postgres://user:pass@hôte:5432/geneweb
+cargo run -p cli-tools -- migrate
 ```
 
-L’environnement actuel ne comporte pas de serveur PostgreSQL, les commandes ci-dessus retournent donc un `Connection refused`. Relance-les une fois ta base disponible pour appliquer `crates/database/migrations/001_initial_schema.sql` et produire `sqlx-data.json`.
+1. `001_initial_schema.sql` : schéma de base ;
+2. `002_dated_events.sql` : dates partielles ou approximatives, une naissance et un décès par personne, un mariage par famille, ordre des sources ;
+3. `003_places.sql` : lieux identifiés (homonymes autorisés), coordonnées validées ;
+4. `004_parent_links.sql` : une famille de parents par personne, vue `parent_links` ;
+5. `005_parent_links_indexed.sql` : vue réécrite pour suivre les index (requêtes récursives 7 fois plus rapides).
+
+`migrate` tient un journal (`_sqlx_migrations`) : à utiliser sur une base vide ou déjà migrée par cet outil.
 
 ## 🌐 Serveur HTTP / GraphQL
 
@@ -105,7 +109,7 @@ Chaque lieu est une entité avec son propre identifiant : deux communes homonyme
 
 Dans l’interface, la page **Lieux** (`#/lieux`) affiche l’index avec une carte OpenStreetMap, et chaque lieu a sa fiche (`#/lieu/<id>`) : carte, coordonnées, lien vers openstreetmap.org, chronologie, et pour les rédacteurs, modification, recherche de coordonnées et fusion.
 
-L’exécutable boote sur `0.0.0.0:3000` et charge les pools via variables d’environnement `DATABASE_URL`, `NEO4J_URL`, `REDIS_URL`.
+L’exécutable écoute sur `0.0.0.0:3000` et lit `DATABASE_URL` et `REDIS_URL`.
 
 ## 🎯 Intégration frontend GraphQL
 
@@ -236,19 +240,32 @@ Les mêmes endpoints peuvent alimenter un client React Query/Apollo ou un kit Sv
 
 ## ⚙️ Algorithmes
 
-`genealogy-core` contient un calculateur de consanguinité compatible GeneWeb :
-
-- Traversée Neo4j pour construire les chemins `CHILD_OF`.  
-- Mise en cache des coefficients pour éviter les recalculs.  
-- Récursion asynchrone sécurisée grâce à `async-recursion`.
-
-La numérotation Sosa est isolée dans la crate `sosa` afin de rester réutilisable côté CLI, plugins ou batchs offline.
+- **Consanguinité** (`genealogy_core::fast_inbreeding`) : algorithme de Meuwissen et Luo (1992), mémoire linéaire en la taille de l’ascendance. Sur une ascendance synthétique très entremêlée de 19 000 ancêtres : 0,39 s et 37 Mo (contre 79 s et 5,3 Go pour la récursion de Malécot, gardée dans `kinship` comme référence de test). Un budget d’opérations et deux calculs lourds simultanés au plus protègent le serveur.
+- **Liens de parenté** (`genealogy_core::relationship`) : ancêtres communs les plus proches, nom français accordé au sexe (« arrière-grand-père », « grand-tante », « cousine issue de germain », « demi-frère », « cousin germain d’un parent »…), degrés civil et canonique, plusieurs liens en cas d’implexe. Liens par le sang uniquement (pas encore d’alliances : beau-frère, etc.).
+- **Sosa** (crate `sosa`) : tous les numéros d’un ancêtre présent plusieurs fois, profondeur bornée.
+- **Dates** (`genealogy_types::dates`) : dates partielles et approximatives, saisie et affichage en français, calendrier grégorien.
 
 ## 🧰 Outils complémentaires
 
-- `cli-tools`: `ping-db` vérifie la connectivité, `seed-person` insère un exemple, `create-wizard` et `set-password` gèrent les comptes (voir 🔐 Sécurité).
-- `plugins`: enregistreur minimal pour des plugins analytiques (retour JSON).  
-- `export`: helpers JSON/GEDCOM partagés entre API, CLI et batchs.
+- `cli-tools` : `migrate`, `ping-db`, `seed-person`, `create-wizard` et `set-password` (voir 🔐 Sécurité), `import-gedcom`, `import-gw`, `export-gedcom` (voir ci-dessous).
+- `plugins` : enregistreur minimal pour des plugins analytiques (retour JSON).
+
+## 📥 Import et export
+
+```bash
+# Essai : lit le fichier, exécute l'import puis l'annule, affiche le rapport
+cargo run --release -p cli-tools -- import-gw roglo.gw --dry-run
+cargo run --release -p cli-tools -- import-gw roglo.gw
+cargo run --release -p cli-tools -- import-gedcom arbre.ged
+cargo run --release -p cli-tools -- export-gedcom export.ged [--include-private]
+```
+
+- **GEDCOM 5.5.1** : encodages UTF-8, UTF-16, ANSEL et Windows-1252 ; noms (`GIVN`, `SURN`, `SPFX`, `NICK`), sexe, naissance (à défaut baptême), décès (à défaut inhumation), mariage, dates `ABT`/`BEF`/`AFT`/`BET…AND`/`FROM…TO`/`INT` et double datation, lieux avec `MAP`/`LATI`/`LONG`, sources (`TITL`, `AUTH`, `PUBL`, `REPO`, citation `PAGE`), notes partagées, `RESN`.
+- **GeneWeb `.gw`** : lignes `fam` (couple, mariage, informations personnelles), enfants `beg`…`end`, dates `~ ? < > .. |`, lieux et sources (`#bp`, `#bs`, `#dp`, `#mp`…), `#apriv`/`#apubl`, `src`, `comm`, `cbp`, `csrc`, blocs `notes`, `pevt`, `fevt`. Encodage UTF-8 ou ISO-8859-1.
+- Ce qui n’est pas repris (titres, alias, témoins, relations, calendriers julien/républicain/hébraïque, pages wiki) est signalé dans le rapport avec le numéro de ligne ; une date non convertie est conservée dans les notes de l’événement.
+- **Protection des vivants** : une personne sans décès connu dont la naissance estimée date de moins de 100 ans (ou est inconnue) est importée en fiche privée (`--no-living-rule` pour désactiver). Une confidentialité explicite du fichier est respectée.
+- L’import tient en une transaction (tout ou rien), par lots (`UNNEST`) : 100 000 personnes en 10 s. Il refuse une base non vide (`--allow-nonempty` pour forcer : il crée toujours de nouvelles fiches, sans fusion).
+- Fichiers d’exemple : `examples/famille-dupont.gw` et `examples/famille-dupont.ged`.
 
 ## 🧩 Plugins
 
@@ -295,11 +312,11 @@ registry.register(TitleScanner { meta: /* ... */ });
 - **Langage** : Rust (toolchain épinglée dans `rust-toolchain.toml`, crates en édition 2021).
 - **Runtime async** : Tokio.
 - **Base relationnelle** : PostgreSQL + SQLx.
-- **Graphes** : Neo4j (`neo4rs`).
+- **Graphe de parenté** : vue PostgreSQL et requêtes récursives.
 - **Cache** : Redis (`redis` + connection manager async).
 - **API** : Axum, async-graphql, Tower HTTP, serde/serde_json.
 - **Tracing** : `tracing` + `tracing-subscriber` (init dans `utils`).
-- **CI** : GitHub Actions (`.github/workflows/ci.yml`) exécute `cargo check` (avec `--future-incompat-report`) et `cargo test` sur le workspace, puis `npm ci` + `npm run build` dans `frontend/`.
+- **CI** : GitHub Actions (`.github/workflows/ci.yml`) : `cargo check`, tests unitaires et tests d’intégration de l’API (services PostgreSQL 16 et Redis 7), puis `npm ci` + `npm run build` dans `frontend/`.
 
 ## ▶️ Vérifier / développer
 
@@ -308,17 +325,24 @@ registry.register(TitleScanner { meta: /* ... */ });
 cargo check --workspace
 cargo test --workspace
 
-# Lancer l’API (variables par défaut dans le code)
+# Tests d'intégration de l'API (chaque test crée puis supprime sa base)
+TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
+TEST_REDIS_URL=redis://127.0.0.1:6379 \
+cargo test -p server --test api -- --include-ignored
+
+# Lancer l’API
+cargo run -p cli-tools -- migrate
 cargo run -p server
 
 # Frontend
-cd frontend && npm ci && npm run build
+cd frontend && npm ci && npm run dev
 ```
 
-Prochaines étapes possibles :
-- Finaliser les resolvers GraphQL (mutations famille, privacy, etc.).
+Prochaines étapes possibles :
+- Précalcul hors ligne de la consanguinité de toute la base (comme l’outil `consang` de GeneWeb), pour les ascendances qui dépassent le budget du calcul en direct.
+- Liens par alliance (beau-frère, belle-mère…) et calendriers julien et républicain.
+- Import incrémental (mise à jour d’une base existante sans doublons).
 - Étendre le système de plugins (chargement dynamique, sandbox WASM).
-- Surveiller les releases `redis` (≥1.0) et `sqlx` (≥0.8) pour basculer dès que Rust 2024 sera stabilisé.
 
 ## ⚠️ Compatibilité Rust 2024
 
