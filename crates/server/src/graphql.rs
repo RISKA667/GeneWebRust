@@ -22,14 +22,21 @@ use genealogy_core::consanguinity::ConsanguinityCalculator;
 use genealogy_types::{Family, FamilyId, Person, PersonId, Sex, WizardId};
 use uuid::Uuid;
 
-use crate::config::Config;
+use std::collections::HashMap;
 
-pub type GenealogySchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
+use crate::config::Config;
+use crate::tree::{generation_of, next_generation, push_unique, MAX_PEDIGREE_GENERATIONS};
+
+/// Requêtes publiques : lecture des fiches et calculs, puis arbre et famille.
+#[derive(async_graphql::MergedObject, Default)]
+pub struct Query(QueryRoot, TreeQuery);
+
+pub type GenealogySchema = Schema<Query, MutationRoot, EmptySubscription>;
 
 /// Schéma avec ses limites, sans données : `main` y ajoute la base, les
 /// tests l'utilisent tel quel.
-pub fn schema_builder(config: &Config) -> SchemaBuilder<QueryRoot, MutationRoot, EmptySubscription> {
-    Schema::build(QueryRoot, MutationRoot, EmptySubscription)
+pub fn schema_builder(config: &Config) -> SchemaBuilder<Query, MutationRoot, EmptySubscription> {
+    Schema::build(Query::default(), MutationRoot, EmptySubscription)
         .limit_depth(config.graphql_max_depth)
         .limit_complexity(config.graphql_max_complexity)
 }
@@ -84,6 +91,7 @@ fn ancestors_cypher(generations: u32) -> Result<String, String> {
     ))
 }
 
+#[derive(Default)]
 pub struct QueryRoot;
 
 #[Object]
@@ -199,6 +207,191 @@ impl QueryRoot {
         }
     }
 }
+
+/// Charge les personnes demandées et ne garde que celles visibles.
+async fn visible_persons(
+    repo: &PersonRepository,
+    viewer: &Viewer,
+    ids: &[PersonId],
+) -> async_graphql::Result<HashMap<PersonId, Person>> {
+    Ok(repo
+        .find_many(ids)
+        .await?
+        .into_iter()
+        .filter(|person| viewer.can_see(person.public))
+        .map(|person| (person.id, person))
+        .collect())
+}
+
+/// Case d'un arbre d'ascendance.
+#[derive(SimpleObject)]
+struct PedigreeEntry {
+    /// Numéro de Sosa : 1 pour la personne, 2 son père, 3 sa mère…
+    sosa: u32,
+    /// 1 pour la personne, 2 pour ses parents…
+    generation: u32,
+    person: PersonPayload,
+}
+
+/// Union d'une personne : conjoint et enfants.
+#[derive(SimpleObject)]
+struct UnionPayload {
+    family_id: ID,
+    spouse: Option<PersonPayload>,
+    children: Vec<PersonPayload>,
+}
+
+/// Famille proche d'une personne.
+#[derive(SimpleObject)]
+struct PersonFamilyPayload {
+    parents: Vec<PersonPayload>,
+    unions: Vec<UnionPayload>,
+    siblings: Vec<PersonPayload>,
+}
+
+#[Object]
+impl TreeQuery {
+    /// Arbre d'ascendance numéroté (Sosa). Une fiche invisible pour
+    /// l'auteur de la requête n'apparaît pas, et l'arbre ne remonte pas
+    /// au-delà d'elle.
+    #[graphql(complexity = "10 + (1usize << generations.min(MAX_PEDIGREE_GENERATIONS)) * child_complexity")]
+    async fn pedigree(
+        &self,
+        ctx: &Context<'_>,
+        person_id: ID,
+        generations: u32,
+    ) -> async_graphql::Result<Vec<PedigreeEntry>> {
+        if !(1..=MAX_PEDIGREE_GENERATIONS).contains(&generations) {
+            return Err(async_graphql::Error::new(format!(
+                "`generations` doit être compris entre 1 et {MAX_PEDIGREE_GENERATIONS}"
+            )));
+        }
+        let viewer = viewer(ctx);
+        let db = ctx.data::<DatabasePool>()?.clone();
+        let persons = PersonRepository::new(db.clone());
+        let families = FamilyRepository::new(db);
+        let root_id = PersonId(parse_uuid(&person_id)?);
+        let Some(root) = visible_person(&persons, viewer, root_id).await? else {
+            return Err(not_found());
+        };
+
+        let mut entries = vec![PedigreeEntry {
+            sosa: 1,
+            generation: 1,
+            person: PersonPayload::for_viewer(root, viewer),
+        }];
+        let mut frontier = vec![(1u32, root_id)];
+        for _ in 0..generations {
+            let ids: Vec<PersonId> = frontier.iter().map(|(_, id)| *id).collect();
+            let parents = families.parents_of_many(&ids).await?;
+            let candidates = next_generation(&frontier, &parents);
+            let mut wanted = Vec::new();
+            push_unique(&mut wanted, candidates.iter().map(|(_, id)| *id));
+            let found = visible_persons(&persons, viewer, &wanted).await?;
+
+            frontier = candidates
+                .into_iter()
+                .filter(|(_, id)| found.contains_key(id))
+                .collect();
+            for (sosa, id) in &frontier {
+                entries.push(PedigreeEntry {
+                    sosa: *sosa,
+                    generation: generation_of(*sosa),
+                    person: PersonPayload::for_viewer(found[id].clone(), viewer),
+                });
+            }
+            if frontier.is_empty() {
+                break;
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Parents, unions (conjoint et enfants) et frères et sœurs. Les
+    /// familles et les fiches invisibles pour l'auteur de la requête sont
+    /// omises.
+    #[graphql(complexity = "50 + 30 * child_complexity")]
+    async fn family(
+        &self,
+        ctx: &Context<'_>,
+        person_id: ID,
+    ) -> async_graphql::Result<PersonFamilyPayload> {
+        let viewer = viewer(ctx);
+        let db = ctx.data::<DatabasePool>()?.clone();
+        let persons = PersonRepository::new(db.clone());
+        let families = FamilyRepository::new(db);
+        let id = PersonId(parse_uuid(&person_id)?);
+        if visible_person(&persons, viewer, id).await?.is_none() {
+            return Err(not_found());
+        }
+
+        let as_child: Vec<Family> = families
+            .families_as_child(id)
+            .await?
+            .into_iter()
+            .filter(|f| viewer.can_see(f.public))
+            .collect();
+        let as_parent: Vec<Family> = families
+            .families_as_parent(id)
+            .await?
+            .into_iter()
+            .filter(|f| viewer.can_see(f.public))
+            .collect();
+
+        let mut parent_ids = Vec::new();
+        let mut sibling_ids = Vec::new();
+        for family in &as_child {
+            push_unique(&mut parent_ids, family.father.into_iter().chain(family.mother));
+            push_unique(
+                &mut sibling_ids,
+                family.children.iter().copied().filter(|c| *c != id),
+            );
+        }
+        let mut all = parent_ids.clone();
+        push_unique(&mut all, sibling_ids.iter().copied());
+        for family in &as_parent {
+            push_unique(
+                &mut all,
+                family
+                    .father
+                    .into_iter()
+                    .chain(family.mother)
+                    .chain(family.children.iter().copied()),
+            );
+        }
+        let found = visible_persons(&persons, viewer, &all).await?;
+        let pick = |ids: &[PersonId]| -> Vec<PersonPayload> {
+            ids.iter()
+                .filter_map(|id| found.get(id))
+                .map(|p| PersonPayload::for_viewer(p.clone(), viewer))
+                .collect()
+        };
+
+        let unions = as_parent
+            .iter()
+            .map(|family| {
+                let spouse = [family.father, family.mother]
+                    .into_iter()
+                    .flatten()
+                    .find(|p| *p != id);
+                UnionPayload {
+                    family_id: ID::from(family.id.0.to_string()),
+                    spouse: spouse.and_then(|s| pick(&[s]).into_iter().next()),
+                    children: pick(&family.children),
+                }
+            })
+            .collect();
+
+        Ok(PersonFamilyPayload {
+            parents: pick(&parent_ids),
+            unions,
+            siblings: pick(&sibling_ids),
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct TreeQuery;
 
 /// Longueur maximale d'un chemin de parenté recherché.
 pub const MAX_RELATIONSHIP_DISTANCE: u32 = 40;

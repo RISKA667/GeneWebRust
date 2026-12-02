@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use anyhow::{anyhow, Result};
 use genealogy_types::{Family, FamilyId, Person, PersonId, Sex, WizardId};
 use neo4rs::{query, Graph};
@@ -127,6 +129,27 @@ impl PersonRepository {
         Ok(person)
     }
 
+    /// Charge plusieurs personnes en une requête (sans passer par le cache).
+    /// L'ordre du résultat n'est pas garanti.
+    pub async fn find_many(&self, ids: &[PersonId]) -> Result<Vec<Person>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let uuids: Vec<Uuid> = ids.iter().map(|id| id.0).collect();
+        let rows = sqlx::query(
+            r#"
+            SELECT id, first_name, surname, surname_prefix, sex, public, notes,
+                   created_at, updated_at, updated_by
+            FROM persons
+            WHERE id = ANY($1)
+            "#,
+        )
+        .bind(&uuids)
+        .fetch_all(&self.pool.postgres)
+        .await?;
+        Ok(rows.iter().map(row_to_person).collect())
+    }
+
     /// Recherche par nom (50 résultats au plus). Les fiches privées ne sont
     /// renvoyées que si `include_private` est vrai : le filtre est appliqué
     /// dans la requête, pas après coup.
@@ -141,17 +164,18 @@ impl PersonRepository {
             SELECT id, first_name, surname, surname_prefix, sex, public, notes,
                    created_at, updated_at, updated_by
             FROM persons
-            WHERE (surname || ' ' || first_name) ILIKE $1 ESCAPE '\'
-              AND (public OR $2)
+            WHERE surname ILIKE $1 ESCAPE '\'
+              AND first_name ILIKE $2 ESCAPE '\'
+              AND (public OR $3)
             ORDER BY surname, first_name
             LIMIT 50
             "#,
         )
-        .bind(format!(
-            "%{} {}%",
-            escape_like(surname),
-            escape_like(first_name)
-        ))
+        // Nom et prénom sont cherchés séparément : « Mart » trouve
+        // « Martin » (l'ancien motif « %nom prénom% » exigeait le nom
+        // complet suivi d'un espace).
+        .bind(format!("%{}%", escape_like(surname.trim())))
+        .bind(format!("%{}%", escape_like(first_name.trim())))
         .bind(include_private)
         .fetch_all(&self.pool.postgres)
         .await?;
@@ -520,6 +544,74 @@ impl FamilyRepository {
             date: row.get::<Option<NaiveDate>, _>("date_value"),
             notes: row.get::<Option<String>, _>("notes"),
         })
+    }
+
+    /// Père et mère de chaque enfant demandé, d'après la première famille
+    /// où il figure comme enfant (une requête pour tous les enfants).
+    pub async fn parents_of_many(
+        &self,
+        children: &[PersonId],
+    ) -> Result<HashMap<PersonId, (Option<PersonId>, Option<PersonId>)>> {
+        if children.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let uuids: Vec<Uuid> = children.iter().map(|id| id.0).collect();
+        let rows = sqlx::query(
+            r#"
+            SELECT DISTINCT ON (fc.child_id) fc.child_id, f.father_id, f.mother_id
+            FROM family_children fc
+            JOIN families f ON f.id = fc.family_id
+            WHERE fc.child_id = ANY($1)
+            ORDER BY fc.child_id, f.created_at
+            "#,
+        )
+        .bind(&uuids)
+        .fetch_all(&self.pool.postgres)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                (
+                    PersonId(row.get::<Uuid, _>("child_id")),
+                    (
+                        row.get::<Option<Uuid>, _>("father_id").map(PersonId),
+                        row.get::<Option<Uuid>, _>("mother_id").map(PersonId),
+                    ),
+                )
+            })
+            .collect())
+    }
+
+    /// Familles où la personne figure comme enfant.
+    pub async fn families_as_child(&self, person: PersonId) -> Result<Vec<Family>> {
+        self.families_where(
+            "id IN (SELECT family_id FROM family_children WHERE child_id = $1)",
+            person,
+        )
+        .await
+    }
+
+    /// Familles où la personne est le père ou la mère (ses unions).
+    pub async fn families_as_parent(&self, person: PersonId) -> Result<Vec<Family>> {
+        self.families_where("father_id = $1 OR mother_id = $1", person)
+            .await
+    }
+
+    async fn families_where(&self, condition: &'static str, person: PersonId) -> Result<Vec<Family>> {
+        let rows = sqlx::query(&format!(
+            "SELECT id, father_id, mother_id, notes, public, created_at, updated_at
+             FROM families WHERE {condition} ORDER BY created_at"
+        ))
+        .bind(person.0)
+        .fetch_all(&self.pool.postgres)
+        .await?;
+        let mut families = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id = FamilyId(row.get::<Uuid, _>("id"));
+            let children = self.fetch_children(id).await?;
+            families.push(row_to_family(&row, children));
+        }
+        Ok(families)
     }
 
     pub async fn find_by_id(&self, id: FamilyId) -> Result<Option<Family>> {

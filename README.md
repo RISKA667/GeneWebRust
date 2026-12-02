@@ -57,7 +57,7 @@ Crate `server` :
 
 - Axum 0.8 + `tower-http` (CORS, délai maximal, taille de corps).
 - GraphQL via `async-graphql` 7.
-- Résolveurs exposés : `person`, `searchPersons`, `ancestors`, `consanguinity`, `calculateRelationship`.
+- Résolveurs exposés : `person`, `searchPersons`, `ancestors`, `pedigree` (arbre Sosa, 8 générations au plus), `family` (parents, unions, fratrie), `consanguinity`, `calculateRelationship`.
 - Les types GraphQL (`PersonPayload`, `SexGql`, `RelationshipPayload`) encapsulent les entités métiers pour éviter de coupler `genealogy-types` à GraphQL.
 - REST de compat’ : `GET /api/persons/{id}`, `GET /api/search`.
 - Authentification : `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`.
@@ -143,7 +143,13 @@ Chaque appel Redis lié aux sessions ou aux compteurs est borné à 500 ms. Le s
 - `cd frontend && npm ci && npm run dev` lance le serveur de dev (port 5173) avec proxy vers `localhost:3000`.  
 - `npm run build` produit un bundle prêt à être servi par un CDN ou un reverse proxy simple.  
 - Variables optionnelles `VITE_GRAPHQL_URL` (défaut `/api/graphql`) et `VITE_AUTH_URL` (défaut `/api/auth`) pour cibler une API distante (l’origine doit alors figurer dans `CORS_ALLOWED_ORIGINS`).
-- Fonctionnalités actuelles : connexion/déconnexion des wizards, recherche de personnes (`searchPersons`), affichage détaillé + ascendance + consanguinité, calcul de relation (`calculateRelationship`) et bascule de confidentialité (`setPersonPrivacy`, visible seulement pour un wizard autorisé à écrire).
+- Interface publique et d’administration, au design épuré (typographie système, barre translucide, mode sombre automatique, adaptée au mobile) :
+  - **Accueil / recherche** par nom et prénom (début de nom accepté), recherche rapide dans la barre de navigation (« Nom Prénom »).
+  - **Fiche personne** (`#/personne/<id>/arbre|famille|analyses`) :
+    - *Arbre* : arbre ascendant horizontal numéroté selon Sosa, sur 2 à 4 générations, implexe visible, cases « Père / Mère inconnu(e) » ;
+    - *Famille* : parents, unions (conjoint et enfants), frères et sœurs ;
+    - *Analyses* : consanguinité avec jauge et repères, lien de parenté avec une personne choisie par son nom.
+  - **Connexion des wizards** dans une fenêtre dédiée ; interrupteur « Fiche publique » pour les rédacteurs.
 
 ### Exemple de requête (fetch)
 

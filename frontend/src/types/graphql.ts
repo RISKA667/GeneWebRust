@@ -5,20 +5,32 @@ export interface PersonSummary {
   id: string;
   firstName: string;
   surname: string;
+  surnamePrefix?: string | null;
+  sex: Sex;
   public: boolean;
 }
 
 export interface PersonDetails extends PersonSummary {
-  surnamePrefix?: string | null;
   nicknames: string[];
   notes?: string | null;
-  sex: Sex;
 }
 
-export interface AncestorSummary {
-  id: string;
-  firstName: string;
-  surname: string;
+export interface PedigreeEntry {
+  sosa: number;
+  generation: number;
+  person: PersonSummary;
+}
+
+export interface UnionSummary {
+  familyId: string;
+  spouse: PersonSummary | null;
+  children: PersonSummary[];
+}
+
+export interface PersonFamily {
+  parents: PersonSummary[];
+  unions: UnionSummary[];
+  siblings: PersonSummary[];
 }
 
 export interface RelationshipPayload {

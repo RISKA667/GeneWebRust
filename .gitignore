@@ -19,3 +19,6 @@ dist-ssr/
 .idea
 .DS_Store
 *.sw?
+
+# Instantanés Redis locaux
+dump.rdb

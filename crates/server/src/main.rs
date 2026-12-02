@@ -3,6 +3,7 @@ mod config;
 mod graphql;
 mod rest;
 mod security;
+mod tree;
 
 use std::env;
 use std::net::SocketAddr;
