@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "claude/**", "cursor/**"]
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # rustup installe la toolchain épinglée dans rust-toolchain.toml
+      - name: Installer la toolchain
+        run: rustup toolchain install
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+
+      - name: cargo check
+        env:
+          SQLX_OFFLINE: "true"
+        run: cargo check --workspace --all-targets --locked --future-incompat-report
+
+      - name: cargo test
+        env:
+          SQLX_OFFLINE: "true"
+        run: cargo test --workspace --locked
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: npm ci
+        run: npm ci
+
+      - name: Build
+        run: npm run build
