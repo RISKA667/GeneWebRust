@@ -35,6 +35,12 @@ fn main() -> Result<()> {
                 .ok_or_else(|| anyhow!("Utilisation : cli-tools export-gedcom <fichier.ged> [--include-private]"))?;
             Runtime::new()?.block_on(export(path, include_private))
         }
+        Some("migrate") => Runtime::new()?.block_on(async {
+            let pool = postgres().await?;
+            database::MIGRATOR.run(&pool).await?;
+            println!("Schéma à jour ({} migrations)", database::MIGRATOR.iter().count());
+            Ok(())
+        }),
         Some("set-password") => {
             let username = args
                 .next()
@@ -98,6 +104,7 @@ async fn connect() -> Result<DatabasePool> {
 
 const USAGE: &str = "Utilisation :
   cli-tools ping-db
+  cli-tools migrate
   cli-tools seed-person [prénom] [nom]
   cli-tools create-wizard <utilisateur> <email> [--admin] [--permissions ReadAll,WriteAll,...]
   cli-tools set-password <utilisateur>

@@ -25,6 +25,10 @@ pub use events::{
     EventDraft, EventKind, EventOwner, EventRecord, EventRepository, SourceDraft, SourceRecord,
 };
 
+/// Migrations du schéma, embarquées dans le binaire (`crates/database/migrations`).
+/// À appliquer sur une base vide, ou sur une base déjà gérée par sqlx.
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
 type PgTx<'a> = Transaction<'a, Postgres>;
 
 /// Pools partagés pour l'ensemble de l'application.
