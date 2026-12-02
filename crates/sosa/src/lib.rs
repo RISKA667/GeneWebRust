@@ -35,7 +35,7 @@ pub fn generation(n: u64) -> u32 {
 
 /// La case `n` est-elle celle d'un homme (numéro pair, hors 1) ?
 pub fn is_paternal(n: u64) -> bool {
-    n > 1 && n % 2 == 0
+    n > 1 && n.is_multiple_of(2)
 }
 
 /// Numérote l'ascendance de `root` sur `generations` générations au plus

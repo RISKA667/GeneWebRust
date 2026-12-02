@@ -19,7 +19,7 @@ use database::{
     DatabasePool, FamilyChanges, FamilyDraft, FamilyEventNew, FamilyEventRecord, FamilyRepository,
     PersonRepository, PersonUpdate,
 };
-use genealogy_core::consanguinity::{pedigree_from, ConsanguinityCalculator};
+use genealogy_core::consanguinity::{kinship_of, ConsanguinityCalculator, MAX_OPS};
 use genealogy_core::relationship;
 use genealogy_types::{Family, FamilyId, Person, PersonId, Sex, WizardId};
 use uuid::Uuid;
@@ -94,6 +94,20 @@ fn check_generations(generations: u32) -> Result<u32, String> {
         ));
     }
     Ok(generations)
+}
+
+/// Calculs lourds (consanguinité, parentés) simultanés sur tout le serveur :
+/// au-delà, les demandes attendent, puis sont refusées après quelques
+/// secondes.
+static HEAVY_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+async fn heavy_permit() -> async_graphql::Result<tokio::sync::SemaphorePermit<'static>> {
+    match tokio::time::timeout(std::time::Duration::from_secs(5), HEAVY_WORK.acquire()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        _ => Err(async_graphql::Error::new(
+            "Serveur occupé par d'autres calculs : réessayez dans un instant",
+        )),
+    }
 }
 
 /// Nombre de liens de parenté renvoyés au plus (implexe).
@@ -188,6 +202,7 @@ impl QueryRoot {
         if visible_person(&repo, viewer, id).await?.is_none() {
             return Err(not_found());
         }
+        let _permit = heavy_permit().await?;
         let mut calculator = ConsanguinityCalculator::new(db);
         Ok(calculator.calculate(id).await?)
     }
@@ -218,6 +233,7 @@ impl QueryRoot {
             return Ok(None);
         }
 
+        let _permit = heavy_permit().await?;
         let ancestry = GraphRepository::new(db.postgres.clone())
             .ancestry(&[a, b])
             .await?;
@@ -227,7 +243,7 @@ impl QueryRoot {
                 .map(|(child, p)| (*child, (p.father, p.mother)))
                 .collect();
             let links = relationship::find_links(a, b, &parents, MAX_RELATIONSHIP_LINKS);
-            let kinship = pedigree_from(&ancestry).kinship(a, b).ok();
+            let kinship = kinship_of(&ancestry, a, b, MAX_OPS).ok();
             (links, kinship)
         })
         .await?;

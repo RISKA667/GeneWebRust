@@ -1,0 +1,33 @@
+encoding: utf-8
+gwplus
+
+fam Dupont Jacques 2/2/1820 #bp Rouen,_Seine-Maritime #bs Registre_paroissial_de_Saint-Maclou 1888 #dp Rouen,_Seine-Maritime #occu Tisserand +14/5/1845 #mp Rouen,_Seine-Maritime #ms Acte_de_mariage_n°_77 Lefèvre Marie ~1823 #bp Elbeuf 1890..1892
+comm Contrat passé devant Me Durand, notaire à Rouen
+beg
+- h Henri 3/3/1846 #bp Rouen,_Seine-Maritime 1910 #dp Le_Havre
+- f Louise 12/1848 #bp Rouen,_Seine-Maritime >1900
+- h Paul.1 1850 0 #mj
+end
+
+fam Dupont Henri +1872 #mp Le_Havre Martin Adèle 1850 #bp Honfleur 1925 #dp Le_Havre
+beg
+- h Georges 8/9/1873 #bp Le_Havre 1944 #dp Caen
+- f Jeanne 1876 #bp Le_Havre 1950
+end
+
+fam Leroy Émile 1845 #bp Évreux 1915 +1870 #mp Rouen,_Seine-Maritime Dupont Louise
+beg
+- f Berthe 1872 #bp Évreux 1960
+end
+
+fam Dupont Georges +1898 #mp Caen Leroy Berthe
+beg
+- h Marcel 1900 #bp Caen 1980 #dp Caen
+- f Simone 1935 #bp Caen
+end
+
+notes Dupont Jacques
+beg
+Tisserand établi rue des Arpents.
+Témoin au mariage de son neveu en 1860.
+end notes

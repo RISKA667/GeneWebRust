@@ -5,12 +5,11 @@ members = [
     "crates/genealogy-core",
     "crates/sosa",
     "crates/database",
-    "crates/gedcom",
+    "crates/interchange",
     "crates/server",
     "crates/admin-portal",
     "crates/cli-tools",
     "crates/plugins",
-    "crates/export",
     "crates/utils",
     "crates/auth",
 ]

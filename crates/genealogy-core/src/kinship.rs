@@ -26,6 +26,8 @@ pub enum PedigreeError<Id> {
     Cycle(Id),
     /// Plus de deux parents déclarés pour un même individu.
     TooManyParents(Id),
+    /// Le calcul dépasse le budget de mémoire fixé (ascendance trop dense).
+    TooComplex,
 }
 
 impl<Id: fmt::Debug> fmt::Display for PedigreeError<Id> {
@@ -33,6 +35,9 @@ impl<Id: fmt::Debug> fmt::Display for PedigreeError<Id> {
         match self {
             PedigreeError::Cycle(id) => {
                 write!(f, "cycle de parenté détecté autour de {id:?}")
+            }
+            PedigreeError::TooComplex => {
+                write!(f, "calcul trop coûteux : ascendance trop vaste ou trop entremêlée")
             }
             PedigreeError::TooManyParents(id) => {
                 write!(f, "plus de deux parents déclarés pour {id:?}")
@@ -77,19 +82,38 @@ impl<Id: Copy + Eq + Hash> Pedigree<Id> {
         self
     }
 
+    /// Parents déclarés d'un individu (0 à 2 en principe).
+    pub(crate) fn parents_list(&self, id: Id) -> Vec<Id> {
+        self.parents_of(id).to_vec()
+    }
+
     fn parents_of(&self, id: Id) -> &[Id] {
         self.parents.get(&id).map(Vec::as_slice).unwrap_or(&[])
     }
 
     /// Coefficient de consanguinité de `person` (entre 0 et 1).
     pub fn inbreeding(&self, person: Id) -> Result<f64, PedigreeError<Id>> {
-        Kinship::new(self).inbreeding(person)
+        Kinship::new(self, usize::MAX).inbreeding(person)
+    }
+
+    /// Comme [`Pedigree::inbreeding`], mais en mémorisant au plus
+    /// `max_pairs` coefficients intermédiaires : au-delà, renvoie
+    /// [`PedigreeError::TooComplex`] au lieu de consommer une mémoire non
+    /// bornée (le nombre de paires croît comme le carré de l'ascendance
+    /// quand l'implexe est fort).
+    pub fn inbreeding_within(&self, person: Id, max_pairs: usize) -> Result<f64, PedigreeError<Id>> {
+        Kinship::new(self, max_pairs).inbreeding(person)
+    }
+
+    /// Comme [`Pedigree::kinship`], avec un budget de paires.
+    pub fn kinship_within(&self, a: Id, b: Id, max_pairs: usize) -> Result<f64, PedigreeError<Id>> {
+        Kinship::new(self, max_pairs).kinship(a, b)
     }
 
     /// Coefficient de parenté entre deux individus (probabilité qu'un allèle
     /// tiré au hasard chez chacun soit identique par descendance).
     pub fn kinship(&self, a: Id, b: Id) -> Result<f64, PedigreeError<Id>> {
-        Kinship::new(self).kinship(a, b)
+        Kinship::new(self, usize::MAX).kinship(a, b)
     }
 }
 
@@ -97,15 +121,17 @@ struct Kinship<'a, Id> {
     pedigree: &'a Pedigree<Id>,
     rank: HashMap<Id, u32>,
     phi: HashMap<(Id, Id), f64>,
+    max_entries: usize,
     inbreeding: HashMap<Id, f64>,
 }
 
 impl<'a, Id: Copy + Eq + Hash> Kinship<'a, Id> {
-    fn new(pedigree: &'a Pedigree<Id>) -> Self {
+    fn new(pedigree: &'a Pedigree<Id>, max_pairs: usize) -> Self {
         Self {
             pedigree,
             rank: HashMap::new(),
             phi: HashMap::new(),
+            max_entries: max_pairs.saturating_mul(2),
             inbreeding: HashMap::new(),
         }
     }
@@ -238,6 +264,9 @@ impl<'a, Id: Copy + Eq + Hash> Kinship<'a, Id> {
                         }
                     }
                     if !missing {
+                        if self.phi.len() >= self.max_entries {
+                            return Err(PedigreeError::TooComplex);
+                        }
                         self.phi.insert((a, b), value);
                         self.phi.insert((b, a), value);
                         stack.pop();
@@ -405,5 +434,17 @@ mod tests {
         // Frères et sœurs répétés sur 20 000 générations : F tend vers 1.
         let f = p.inbreeding(2 * (GENERATIONS - 1)).unwrap();
         assert!(f > 0.999 && f <= 1.0, "F = {f}");
+    }
+
+    #[test]
+    fn budget_depasse() {
+        let p = Pedigree::new()
+            .with_parents(3, 1, 2)
+            .with_parents(4, 1, 2)
+            .with_parents(5, 3, 4)
+            .with_parents(6, 3, 4)
+            .with_parents(7, 5, 6);
+        assert_eq!(p.inbreeding_within(7, 1), Err(PedigreeError::TooComplex));
+        assert_eq!(p.inbreeding_within(7, 1_000), Ok(0.375));
     }
 }

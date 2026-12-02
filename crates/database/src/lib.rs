@@ -11,9 +11,11 @@ use uuid::Uuid;
 pub mod auth_store;
 pub mod events;
 pub mod graph;
+pub mod interchange_io;
 pub mod places;
 
 pub use auth_store::{RateCounter, SessionStore, WizardRecord, WizardRepository};
+pub use interchange_io::{export_batch, import_batch, ImportReport};
 pub use graph::{GraphRepository, ParentPair, MAX_ANCESTOR_DEPTH};
 pub use places::{
     Coordinates, CoordinatesSource, PlaceDraft, PlaceEvent, PlaceIndexEntry, PlaceRecord, PlaceRef,

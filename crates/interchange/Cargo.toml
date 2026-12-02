@@ -1,0 +1,9 @@
+[package]
+name = "interchange"
+version = "0.1.0"
+edition = "2021"
+description = "Formats d'échange généalogiques : GEDCOM 5.5.1 (lecture, écriture) et GeneWeb .gw (lecture)"
+
+[dependencies]
+genealogy-types = { path = "../genealogy-types" }
+unicode-normalization = "0.1"

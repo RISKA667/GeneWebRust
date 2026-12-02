@@ -1,0 +1,75 @@
+0 HEAD
+1 SOUR EXEMPLE
+1 GEDC
+2 VERS 5.5.1
+2 FORM LINEAGE-LINKED
+1 CHAR UTF-8
+0 @R1@ REPO
+1 NAME Archives départementales de Seine-Maritime
+0 @S1@ SOUR
+1 TITL Registres paroissiaux de Saint-Maclou
+1 REPO @R1@
+0 @I1@ INDI
+1 NAME Jacques /Dupont/
+1 SEX M
+1 BIRT
+2 DATE 2 FEB 1820
+2 PLAC Rouen, Seine-Maritime, France
+3 MAP
+4 LATI N49.440459
+4 LONG E1.093966
+2 SOUR @S1@
+3 PAGE BMS 1820, f° 3
+1 DEAT
+2 DATE 1888
+2 PLAC Rouen, Seine-Maritime, France
+1 OCCU Tisserand
+0 @I2@ INDI
+1 NAME Marie /Lefèvre/
+1 SEX F
+1 BIRT
+2 DATE ABT 1823
+2 PLAC Elbeuf, Seine-Maritime, France
+1 DEAT
+2 DATE BET 1890 AND 1892
+0 @I3@ INDI
+1 NAME Henri /Dupont/
+1 SEX M
+1 BIRT
+2 DATE 3 MAR 1846
+2 PLAC Rouen, Seine-Maritime, France
+1 DEAT
+2 DATE 1910
+2 PLAC Le Havre, Seine-Maritime, France
+0 @I4@ INDI
+1 NAME Louise /Dupont/
+1 SEX F
+1 BIRT
+2 DATE DEC 1848
+1 DEAT
+2 DATE AFT 1900
+0 @I5@ INDI
+1 NAME Simone /Dupont/
+1 SEX F
+1 BIRT
+2 DATE 1935
+2 PLAC Caen, Calvados, France
+0 @I6@ INDI
+1 NAME Pierre /Dupont/
+1 SEX M
+1 CHR
+2 DATE @#DJULIAN@ 1 JAN 1600
+0 @F1@ FAM
+1 HUSB @I1@
+1 WIFE @I2@
+1 CHIL @I3@
+1 CHIL @I4@
+1 MARR
+2 DATE 14 MAY 1845
+2 PLAC Rouen, Seine-Maritime, France
+2 SOUR @S1@
+3 PAGE Mariages 1845, acte n° 77
+0 @F2@ FAM
+1 HUSB @I3@
+1 CHIL @I5@
+0 TRLR
