@@ -51,17 +51,7 @@ async fn main() -> Result<()> {
 
     let state = AppState { db: db.clone(), schema };
 
-    let app = Router::new()
-        .route("/", get(index))
-        .route(
-            "/api/graphql",
-            get(graphql_handler).post(graphql_handler),
-        )
-        .route("/api/persons/:id", get(get_person))
-        .route("/api/search", get(search_persons))
-        .route("/playground", get(graphql_playground))
-        .with_state(state)
-        .layer(CorsLayer::permissive());
+    let app = routes().with_state(state).layer(CorsLayer::permissive());
 
     let addr = "0.0.0.0:3000";
     tracing::info!("🚀 GeneWeb Rust server listening on {addr}");
@@ -72,6 +62,35 @@ async fn main() -> Result<()> {
         .await?;
 
     Ok(())
+}
+
+/// Table de routage. Axum 0.8 attend la syntaxe `{param}` pour les segments
+/// dynamiques (l'ancienne syntaxe `:param` provoque un panic au démarrage).
+fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/", get(index))
+        .route("/api/graphql", get(graphql_handler).post(graphql_handler))
+        .route("/api/persons/{id}", get(get_person))
+        .route("/api/search", get(search_persons))
+        .route("/playground", get(graphql_playground))
+}
+
+/// Nombre maximal de générations accepté par la requête `ancestors`.
+const MAX_ANCESTOR_GENERATIONS: u32 = 30;
+
+/// Construit la requête Cypher des ascendants. Neo4j n'accepte pas de
+/// paramètre dans les bornes d'un chemin de longueur variable : la borne est
+/// donc validée puis insérée dans le texte de la requête.
+fn ancestors_cypher(generations: u32) -> Result<String, String> {
+    if !(1..=MAX_ANCESTOR_GENERATIONS).contains(&generations) {
+        return Err(format!(
+            "`generations` doit être compris entre 1 et {MAX_ANCESTOR_GENERATIONS} (reçu : {generations})"
+        ));
+    }
+    Ok(format!(
+        "MATCH (p:Person {{id: $id}})-[:CHILD_OF*1..{generations}]->(ancestor:Person) \
+         RETURN DISTINCT ancestor.id AS id"
+    ))
 }
 
 async fn shutdown_signal() {
@@ -171,11 +190,8 @@ impl QueryRoot {
     ) -> async_graphql::Result<Vec<PersonPayload>> {
         let db = ctx.data::<DatabasePool>()?.clone();
         let uuid = parse_uuid(&person_id)?;
-        let query = neo4rs::query(
-            "MATCH (p:Person {id: $id})-[:CHILD_OF*1..$gen]->(ancestor:Person) RETURN ancestor.id as id",
-        )
-        .param("id", uuid.to_string())
-        .param("gen", generations as i64);
+        let cypher = ancestors_cypher(generations).map_err(async_graphql::Error::new)?;
+        let query = neo4rs::query(&cypher).param("id", uuid.to_string());
 
         let mut result = db.neo4j.execute(query).await?;
         let mut ids = Vec::new();
@@ -677,3 +693,29 @@ fn parse_uuid(id: &ID) -> async_graphql::Result<Uuid> {
 }
 
 pub type GenealogySchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn la_table_de_routage_se_construit_sans_panic() {
+        let _ = routes();
+    }
+
+    #[test]
+    fn borne_de_generations_inseree_dans_la_requete() {
+        let cypher = ancestors_cypher(4).unwrap();
+        assert!(cypher.contains("[:CHILD_OF*1..4]"), "{cypher}");
+        assert!(!cypher.contains("$gen"));
+        assert!(cypher.contains("$id"));
+    }
+
+    #[test]
+    fn borne_de_generations_validee() {
+        assert!(ancestors_cypher(0).is_err());
+        assert!(ancestors_cypher(MAX_ANCESTOR_GENERATIONS).is_ok());
+        assert!(ancestors_cypher(MAX_ANCESTOR_GENERATIONS + 1).is_err());
+        assert!(ancestors_cypher(u32::MAX).is_err());
+    }
+}

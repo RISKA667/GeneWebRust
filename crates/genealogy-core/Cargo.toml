@@ -10,4 +10,3 @@ database = { path = "../database" }
 neo4rs = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
-async-recursion = "1.1"

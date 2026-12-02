@@ -1,13 +1,19 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use anyhow::Result;
-use async_recursion::async_recursion;
+use anyhow::{anyhow, Result};
 use database::DatabasePool;
 use genealogy_types::PersonId;
 use neo4rs::query;
 use uuid::Uuid;
 
-/// Calculateur de consanguinité basé sur Neo4j + PostgreSQL.
+use crate::kinship::Pedigree;
+
+/// Nombre maximal de générations chargées pour un calcul. Au-delà, les
+/// ancêtres sont considérés comme inconnus (borne de sécurité).
+pub const MAX_ANCESTOR_GENERATIONS: usize = 100;
+
+/// Calculateur de consanguinité : charge l'ascendance depuis Neo4j puis
+/// applique le calcul pur de [`crate::kinship`].
 pub struct ConsanguinityCalculator {
     db: DatabasePool,
     cache: HashMap<PersonId, f64>,
@@ -21,97 +27,57 @@ impl ConsanguinityCalculator {
         }
     }
 
-    /// Formule GeneWeb: F = Σ(1/2)^(n+1) * (1 + F_ancestor)
-    #[async_recursion]
+    /// Coefficient de consanguinité de `person_id` (entre 0 et 1).
     pub async fn calculate(&mut self, person_id: PersonId) -> Result<f64> {
         if let Some(value) = self.cache.get(&person_id) {
             return Ok(*value);
         }
 
-        let parents = self.get_parents(person_id).await?;
-        if parents.len() < 2 {
-            self.cache.insert(person_id, 0.0);
-            return Ok(0.0);
-        }
-
-        let father = parents[0];
-        let mother = parents[1];
-        let common_ancestors = self.find_common_ancestors(father, mother).await?;
-
-        let mut coeff = 0.0;
-        for ancestor in common_ancestors {
-            let father_paths = self.find_paths(father, ancestor).await?;
-            let mother_paths = self.find_paths(mother, ancestor).await?;
-
-            for f_path in &father_paths {
-                for m_path in &mother_paths {
-                    let n = f_path.len() + m_path.len();
-                    let ancestor_coeff = self.calculate(ancestor).await?;
-                    coeff += (0.5_f64).powi((n as i32) + 1) * (1.0 + ancestor_coeff);
-                }
-            }
-        }
+        let pedigree = self.load_pedigree(person_id).await?;
+        let coeff = pedigree
+            .inbreeding(person_id)
+            .map_err(|err| anyhow!(err.to_string()))?;
 
         self.cache.insert(person_id, coeff);
         Ok(coeff)
     }
 
-    async fn get_parents(&self, person_id: PersonId) -> Result<Vec<PersonId>> {
-        let cypher = query(
-            "MATCH (child:Person {id: $id})-[:CHILD_OF]->(parent:Person) RETURN parent.id as id ORDER BY id",
-        )
-        .param("id", person_id.0.to_string());
+    /// Charge l'ascendance par vagues (une requête par génération), en ne
+    /// visitant chaque individu qu'une fois : pas d'énumération de chemins,
+    /// donc pas d'explosion combinatoire en cas d'implexe.
+    async fn load_pedigree(&self, root: PersonId) -> Result<Pedigree<PersonId>> {
+        let mut pedigree = Pedigree::new();
+        let mut visited: HashSet<PersonId> = HashSet::from([root]);
+        let mut frontier = vec![root];
 
-        let mut result = self.db.neo4j.execute(cypher).await?;
-        let mut parents = Vec::new();
-        while let Some(row) = result.next().await? {
-            let id: String = row.get("id")?;
-            parents.push(PersonId(Uuid::parse_str(&id)?));
+        for _ in 0..MAX_ANCESTOR_GENERATIONS {
+            if frontier.is_empty() {
+                break;
+            }
+            let ids: Vec<String> = frontier.iter().map(|p| p.0.to_string()).collect();
+            let cypher = query(
+                "UNWIND $ids AS cid
+                 MATCH (c:Person {id: cid})-[:CHILD_OF]->(p:Person)
+                 RETURN c.id AS child, p.id AS parent",
+            )
+            .param("ids", ids);
+
+            let mut result = self.db.neo4j.execute(cypher).await?;
+            let mut next = Vec::new();
+            while let Some(row) = result.next().await? {
+                let child: String = row.get("child")?;
+                let parent: String = row.get("parent")?;
+                let child = PersonId(Uuid::parse_str(&child)?);
+                let parent = PersonId(Uuid::parse_str(&parent)?);
+                pedigree.add_parent(child, parent);
+                if visited.insert(parent) {
+                    next.push(parent);
+                }
+            }
+            frontier = next;
         }
-        Ok(parents)
-    }
 
-    async fn find_common_ancestors(
-        &self,
-        father: PersonId,
-        mother: PersonId,
-    ) -> Result<Vec<PersonId>> {
-        let cypher = query(
-            "MATCH (f:Person {id: $father})-[:CHILD_OF*1..]->(ancestor:Person),
-                   (m:Person {id: $mother})-[:CHILD_OF*1..]->(ancestor)
-             RETURN DISTINCT ancestor.id as id",
-        )
-        .param("father", father.0.to_string())
-        .param("mother", mother.0.to_string());
-
-        let mut result = self.db.neo4j.execute(cypher).await?;
-        let mut ancestors = Vec::new();
-        while let Some(row) = result.next().await? {
-            let id: String = row.get("id")?;
-            ancestors.push(PersonId(Uuid::parse_str(&id)?));
-        }
-        Ok(ancestors)
-    }
-
-    async fn find_paths(&self, from: PersonId, to: PersonId) -> Result<Vec<Vec<PersonId>>> {
-        let cypher = query(
-            "MATCH path = (start:Person {id: $from})-[:CHILD_OF*1..]->(end:Person {id: $to})
-             RETURN [node in nodes(path) | node.id] as ids",
-        )
-        .param("from", from.0.to_string())
-        .param("to", to.0.to_string());
-
-        let mut result = self.db.neo4j.execute(cypher).await?;
-        let mut paths = Vec::new();
-        while let Some(row) = result.next().await? {
-            let ids: Vec<String> = row.get("ids")?;
-            let path: Vec<PersonId> = ids
-                .into_iter()
-                .map(|id| Uuid::parse_str(&id).map(PersonId))
-                .collect::<Result<_, _>>()?;
-            paths.push(path);
-        }
-        Ok(paths)
+        Ok(pedigree)
     }
 
     pub fn cache_len(&self) -> usize {

@@ -429,6 +429,14 @@ impl FamilyRepository {
         let notes_field = notes;
         let public_field = public;
 
+        let Some(existing) = self.find_by_id(id).await? else {
+            return Ok(None);
+        };
+        // Parents effectifs après la mise à jour : ceux fournis, sinon ceux déjà
+        // enregistrés. Sans cela, ajouter un enfant seul ne créait aucun lien.
+        let (father_for_edges, mother_for_edges) =
+            effective_parents(&existing, father_field, mother_field);
+
         let mut tx = self.pool.postgres.begin().await?;
 
         if father_field.is_some()
@@ -475,24 +483,23 @@ impl FamilyRepository {
             builder.build().execute(&mut *tx).await?;
         }
 
-        let father_for_edges = father_field.and_then(|opt| opt);
-        let mother_for_edges = mother_field.and_then(|opt| opt);
-
-        if let Some(children) = children {
+        let parents_changed = father_field.is_some() || mother_field.is_some();
+        let children_to_link = if let Some(children) = children {
             self.replace_children(&mut tx, id, &children).await?;
+            Some(children)
+        } else if parents_changed {
+            Some(self.fetch_children_inner(&mut tx, id).await?)
+        } else {
+            None
+        };
+
+        // Neo4j n'est écrit qu'une fois PostgreSQL validé.
+        tx.commit().await?;
+
+        if let Some(children) = children_to_link {
             self.link_family_edges(&children, father_for_edges, mother_for_edges)
                 .await?;
-        } else if father_field.is_some() || mother_field.is_some() {
-            let current_children = self.fetch_children_inner(&mut tx, id).await?;
-            self.link_family_edges(
-                &current_children,
-                father_for_edges,
-                mother_for_edges,
-            )
-            .await?;
         }
-
-        tx.commit().await?;
 
         self.find_by_id(id).await
     }
@@ -699,6 +706,19 @@ impl FamilyRepository {
     }
 }
 
+/// Parents d'une famille après application d'une modification : un champ
+/// absent (`None`) conserve la valeur existante, `Some(None)` l'efface.
+fn effective_parents(
+    existing: &Family,
+    father: Option<Option<PersonId>>,
+    mother: Option<Option<PersonId>>,
+) -> (Option<PersonId>, Option<PersonId>) {
+    (
+        father.unwrap_or(existing.father),
+        mother.unwrap_or(existing.mother),
+    )
+}
+
 fn row_to_family(row: &sqlx::postgres::PgRow, children: Vec<PersonId>) -> Family {
     let created_at: NaiveDateTime = row.get("created_at");
     let updated_at: NaiveDateTime = row.get("updated_at");
@@ -715,5 +735,61 @@ fn row_to_family(row: &sqlx::postgres::PgRow, children: Vec<PersonId>) -> Family
         public: row.get("public"),
         created_at,
         updated_at,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn family(father: Option<PersonId>, mother: Option<PersonId>) -> Family {
+        let now = chrono::Utc::now().naive_utc();
+        Family {
+            id: FamilyId(Uuid::new_v4()),
+            father,
+            mother,
+            children: Vec::new(),
+            marriage: None,
+            divorce: None,
+            other_events: Vec::new(),
+            notes: None,
+            sources: Vec::new(),
+            public: true,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn pid() -> PersonId {
+        PersonId(Uuid::new_v4())
+    }
+
+    /// Cas de `addFamilyChild` : seuls les enfants changent, les liens doivent
+    /// pointer vers les parents déjà enregistrés.
+    #[test]
+    fn ajout_enfant_conserve_les_parents_existants() {
+        let (f, m) = (pid(), pid());
+        let existing = family(Some(f), Some(m));
+        assert_eq!(effective_parents(&existing, None, None), (Some(f), Some(m)));
+    }
+
+    #[test]
+    fn nouveau_parent_remplace_l_ancien() {
+        let (f, m, f2) = (pid(), pid(), pid());
+        let existing = family(Some(f), Some(m));
+        assert_eq!(
+            effective_parents(&existing, Some(Some(f2)), None),
+            (Some(f2), Some(m))
+        );
+    }
+
+    #[test]
+    fn parent_efface_explicitement() {
+        let (f, m) = (pid(), pid());
+        let existing = family(Some(f), Some(m));
+        assert_eq!(
+            effective_parents(&existing, None, Some(None)),
+            (Some(f), None)
+        );
     }
 }
