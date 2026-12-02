@@ -20,11 +20,14 @@ interface SearchResponse {
 interface PersonSearchProps {
   onSelect: (id: string) => void;
   selectedPersonId: string | null;
+  /** Confidentialité modifiée depuis la fiche, prioritaire sur les résultats. */
+  privacyOverrides?: Record<string, boolean>;
 }
 
 export default function PersonSearch({
   onSelect,
   selectedPersonId,
+  privacyOverrides = {},
 }: PersonSearchProps) {
   const [surname, setSurname] = useState("Roglo");
   const [firstName, setFirstName] = useState("");
@@ -98,25 +101,31 @@ export default function PersonSearch({
       )}
 
       <ul className="result-list">
-        {results.map((person) => (
-          <li key={person.id}>
-            <button
-              className={
-                person.id === selectedPersonId
-                  ? "result selected"
-                  : "result"
-              }
-              onClick={() => onSelect(person.id)}
-            >
-              <span>
-                {person.firstName} {person.surname}
-              </span>
-              <span className={person.public ? "tag public" : "tag private"}>
-                {person.public ? "Profil public" : "Profil privé"}
-              </span>
-            </button>
-          </li>
-        ))}
+        {results.map((result) => {
+          const person = {
+            ...result,
+            public: privacyOverrides[result.id] ?? result.public,
+          };
+          return (
+            <li key={person.id}>
+              <button
+                className={
+                  person.id === selectedPersonId
+                    ? "result selected"
+                    : "result"
+                }
+                onClick={() => onSelect(person.id)}
+              >
+                <span>
+                  {person.firstName} {person.surname}
+                </span>
+                <span className={person.public ? "tag public" : "tag private"}>
+                  {person.public ? "Profil public" : "Profil privé"}
+                </span>
+              </button>
+            </li>
+          );
+        })}
       </ul>
     </div>
   );

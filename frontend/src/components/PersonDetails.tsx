@@ -50,11 +50,13 @@ interface TogglePrivacyResponse {
 
 interface PersonDetailsProps {
   personId: string | null;
+  /** Appelé après un changement de confidentialité réussi. */
+  onPrivacyChange?: (id: string, isPublic: boolean) => void;
 }
 
 const DEFAULT_GENERATIONS = 4;
 
-export default function PersonDetails({ personId }: PersonDetailsProps) {
+export default function PersonDetails({ personId, onPrivacyChange }: PersonDetailsProps) {
   const [generations, setGenerations] = useState(DEFAULT_GENERATIONS);
   const [person, setPerson] = useState<PersonDetailsType | null>(null);
   const [ancestors, setAncestors] = useState<AncestorSummary[]>([]);
@@ -118,6 +120,7 @@ export default function PersonDetails({ personId }: PersonDetailsProps) {
         variables: { id: personId, public: !person.public },
       });
       setPerson({ ...person, public: data.setPersonPrivacy.public });
+      onPrivacyChange?.(data.setPersonPrivacy.id, data.setPersonPrivacy.public);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Impossible de modifier la confidentialité");
     } finally {

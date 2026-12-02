@@ -130,10 +130,19 @@ button:not(:disabled):hover {
   padding: 0.8rem 1rem;
   border: 1px solid #e5e7eb;
   background: white;
+  /* La règle générale `button` impose `color: white` : sans cela, les noms
+     étaient blancs sur fond blanc. */
+  color: #111827;
+  font-weight: 500;
   display: flex;
   align-items: center;
   justify-content: space-between;
   text-align: left;
+}
+
+.result:not(:disabled):hover {
+  border-color: #93c5fd;
+  background: #f9fafb;
 }
 
 .result.selected {

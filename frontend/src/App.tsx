@@ -5,6 +5,10 @@ import RelationshipInspector from "./components/RelationshipInspector";
 
 export default function App() {
   const [selectedPersonId, setSelectedPersonId] = useState<string | null>(null);
+  const [privacyOverrides, setPrivacyOverrides] = useState<Record<string, boolean>>({});
+
+  const handlePrivacyChange = (id: string, isPublic: boolean) =>
+    setPrivacyOverrides((current) => ({ ...current, [id]: isPublic }));
 
   return (
     <div className="app-shell">
@@ -23,10 +27,14 @@ export default function App() {
           <PersonSearch
             selectedPersonId={selectedPersonId}
             onSelect={setSelectedPersonId}
+            privacyOverrides={privacyOverrides}
           />
         </section>
         <section className="panel">
-          <PersonDetails personId={selectedPersonId} />
+          <PersonDetails
+            personId={selectedPersonId}
+            onPrivacyChange={handlePrivacyChange}
+          />
           <RelationshipInspector basePersonId={selectedPersonId} />
         </section>
       </main>
