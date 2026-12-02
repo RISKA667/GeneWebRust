@@ -20,11 +20,12 @@ Workspace Cargo (`Cargo.toml` racine) → 11 crates principales :
 | `genealogy-types` | Types métiers (personnes, familles, événements, permissions…). |
 | `genealogy-core` | Algorithmes généalogiques (p. ex. calcul de consanguinité). |
 | `sosa` | Utilitaires de numérotation Sosa-Stradonitz. |
-| `database` | Accès PostgreSQL / Neo4j / Redis + dépôts. |
+| `auth` | Mots de passe (Argon2id), jetons de session, règles d'accès (sans E/S). |
+| `database` | Accès PostgreSQL / Neo4j / Redis + dépôts (dont wizards et sessions). |
 | `gedcom` | Pont GEDCOM ↔️ modèles métiers. |
 | `server` | API publique (Axum + async-graphql) + endpoints REST. |
 | `admin-portal` | Point d'entrée pour un futur panneau d’admin. |
-| `cli-tools` | Utilitaires CLI (ping DB, seed de données). |
+| `cli-tools` | Utilitaires CLI (ping DB, seed de données, création de wizards). |
 | `plugins` | Contrats du système de plugins. |
 | `export` | Exports JSON/GEDCOM centralisés. |
 | `utils` | Initialisation du tracing & helpers partagés. |
@@ -33,7 +34,7 @@ Workspace Cargo (`Cargo.toml` racine) → 11 crates principales :
 
 - **PostgreSQL** : tables `persons`, `families`, `events`, `sources`, etc. Schéma initial dans `crates/database/migrations/001_initial_schema.sql`.  
 - **Neo4j** : stockage des graphes de parenté (`PersonRepository::create_neo4j_node`).  
-- **Redis** : cache objet simple (`person:{uuid}` avec TTL 1h).
+- **Redis** (7.0 ou plus) : cache objet (`person:{uuid}`, TTL 1h), sessions des wizards et compteurs de limitation de débit.
 
 `DatabasePool` ouvre et partage les trois connexions, tandis que `PersonRepository` gère transactions, invalidation du cache et synchronisation Neo4j.
 
@@ -54,12 +55,13 @@ L’environnement actuel ne comporte pas de serveur PostgreSQL, les commandes ci
 
 Crate `server` :
 
-- Axum 0.8 + `tower-http` (CORS).  
+- Axum 0.8 + `tower-http` (CORS, délai maximal, taille de corps).
 - GraphQL via `async-graphql` 7.
 - Résolveurs exposés : `person`, `searchPersons`, `ancestors`, `consanguinity`, `calculateRelationship`.
 - Les types GraphQL (`PersonPayload`, `SexGql`, `RelationshipPayload`) encapsulent les entités métiers pour éviter de coupler `genealogy-types` à GraphQL.
-- REST de compat’ : `GET /api/persons/:id`, `GET /api/search`.
-- GET/POST `/api/graphql` acceptent les requêtes GraphQL standard, et `/playground` expose l’UI Playground intégrée.
+- REST de compat’ : `GET /api/persons/{id}`, `GET /api/search`.
+- Authentification : `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`.
+- POST `/api/graphql` accepte toutes les requêtes ; GET seulement les lectures (une mutation en GET est refusée). `/playground` expose l’UI Playground (désactivable).
 - Mutations disponibles : `createPerson`, `updatePerson`, `setPersonPrivacy`, `createFamily`, `updateFamily`,
   `addFamilyChild`, `removeFamilyChild`, `setFamilyPrivacy`, `addFamilyEvent`.
 
@@ -67,17 +69,81 @@ L’exécutable boote sur `0.0.0.0:3000` et charge les pools via variables d’e
 
 ## 🎯 Intégration frontend GraphQL
 
-- **Endpoint unique** : `https://<host>/api/graphql`, accessible en GET (query string) ou POST (payload JSON).  
+- **Endpoint unique** : `https://<host>/api/graphql`, en POST (payload JSON) ou en GET (query string, lectures seulement).
 - **Playground** : `https://<host>/playground` pour explorer le schéma et générer les requêtes côté product/dev.
-- **CORS** : `CorsLayer::permissive()` autorise les applications Svelte/React locales sans configuration supplémentaire.
+- **CORS** : fermé par défaut ; le frontend passe par un proxy (même origine). Pour une autre origine, la déclarer dans `CORS_ALLOWED_ORIGINS` et appeler l’API avec `credentials: "include"`.
+
+## 🔐 Sécurité
+
+### Comptes et sessions
+
+Les administrateurs (« wizards ») sont créés en ligne de commande ; il n’existe pas d’inscription publique.
+
+```bash
+# Premier administrateur (mot de passe d'au moins 12 caractères)
+WIZARD_PASSWORD='…' cargo run -p cli-tools -- create-wizard alice alice@example.org --admin
+
+# Wizard en lecture seule, ou rédacteur
+cargo run -p cli-tools -- create-wizard bob bob@example.org --permissions ReadAll
+cargo run -p cli-tools -- create-wizard carol carol@example.org --permissions WriteAll
+
+# Changer un mot de passe
+cargo run -p cli-tools -- set-password alice
+```
+
+Sans `WIZARD_PASSWORD`, le mot de passe est lu sur la première ligne de l’entrée standard.
+
+- Mots de passe hachés en **Argon2id**. Un identifiant inconnu coûte le même temps qu’un mauvais mot de passe, avec le même message (pas d’énumération des comptes).
+- Session : jeton aléatoire de 256 bits dans un cookie `HttpOnly; SameSite=Strict; Secure`. Seule son empreinte SHA-256 est stockée dans Redis. Nouveau jeton à chaque connexion ; la déconnexion le révoque.
+- L’auteur d’une modification (`updated_by`, journal `privacy_logs`) est le wizard de la session. Le client ne peut plus le fournir.
+
+### Droits
+
+| Qui | Fiches publiques | Fiches privées | Modifier |
+| --- | :---: | :---: | :---: |
+| Visiteur anonyme | ✅ | ❌ | ❌ |
+| Wizard `ReadAll` (ou `DeleteAll`) | ✅ | ✅ | ❌ |
+| Wizard `WriteAll` | ✅ | ✅ | ✅ |
+| Wizard administrateur | ✅ | ✅ | ✅ |
+
+`WriteOwn` et `DeleteOwn` ne donnent encore aucun droit : la notion de propriétaire d’une fiche n’existe pas dans le modèle.
+
+Pour qui ne peut pas lire les fiches privées, une fiche privée se comporte comme si elle n’existait pas, partout : `person` renvoie `null` ; `searchPersons`, `ancestors` et `/api/search` l’omettent ; `consanguinity`, `calculateRelationship` et `/api/persons/{id}` répondent « introuvable ». L’identifiant du wizard auteur (`updatedBy`) n’est montré qu’aux wizards.
+
+### Limites
+
+| Protection | Défaut | Variable |
+| --- | --- | --- |
+| Requêtes par minute et par IP (compteur Redis partagé) | 300 | `RATE_LIMIT_PER_MINUTE` (0 = désactivé) |
+| Échecs de connexion avant verrouillage, par IP / par compte | 20 / 5 | `LOGIN_MAX_FAILURES_PER_IP`, `LOGIN_MAX_FAILURES_PER_USER` |
+| Durée du verrouillage | 15 min | `LOGIN_LOCKOUT_SECONDS` |
+| Profondeur / complexité GraphQL | 10 / 1000 | `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_COMPLEXITY` |
+| Taille d’un corps de requête | 256 Kio | `MAX_BODY_BYTES` |
+| Durée maximale d’une requête | 30 s | `REQUEST_TIMEOUT_SECONDS` |
+| Durée de vie d’une session | 12 h | `SESSION_TTL_SECONDS` |
+
+Coûts déclarés : `consanguinity` 200, `calculateRelationship` 100, `searchPersons` 10 + 50 × champs, `ancestors` 10 + 5 × générations × champs. `calculateRelationship` ne suit que les liens `CHILD_OF`, sur 40 niveaux au plus.
+
+### Autres variables
+
+- `COOKIE_SECURE` (défaut `true`) : à mettre à `false` seulement pour un développement en HTTP hors `localhost`.
+- `TRUST_PROXY` (défaut `false`) : derrière un reverse proxy qui réécrit `X-Forwarded-For`, prend la dernière adresse de cet en-tête comme IP du client.
+- `CORS_ALLOWED_ORIGINS` : origines autorisées, séparées par des virgules.
+- `ENABLE_PLAYGROUND` (défaut `true`).
+
+Une valeur invalide empêche le serveur de démarrer.
+
+### Si Redis est indisponible
+
+Chaque appel Redis lié aux sessions ou aux compteurs est borné à 500 ms. Le site reste lisible pour tous, comme pour un visiteur anonyme ; la limitation de débit est suspendue et les connexions échouent avec une erreur 503.
 
 ## 🖥️ Portail admin frontend
 
 - Application React + TypeScript (Vite) dans `frontend/`.  
 - `cd frontend && npm ci && npm run dev` lance le serveur de dev (port 5173) avec proxy vers `localhost:3000`.  
 - `npm run build` produit un bundle prêt à être servi par un CDN ou un reverse proxy simple.  
-- Variable `VITE_GRAPHQL_URL` optionnelle pour cibler une API distante (défaut `/api/graphql`).  
-- Fonctionnalités actuelles : recherche de personnes (`searchPersons`), affichage détaillé + ascendance + consanguinité, calcul de relation (`calculateRelationship`) et bascule de confidentialité (`setPersonPrivacy`).
+- Variables optionnelles `VITE_GRAPHQL_URL` (défaut `/api/graphql`) et `VITE_AUTH_URL` (défaut `/api/auth`) pour cibler une API distante (l’origine doit alors figurer dans `CORS_ALLOWED_ORIGINS`).
+- Fonctionnalités actuelles : connexion/déconnexion des wizards, recherche de personnes (`searchPersons`), affichage détaillé + ascendance + consanguinité, calcul de relation (`calculateRelationship`) et bascule de confidentialité (`setPersonPrivacy`, visible seulement pour un wizard autorisé à écrire).
 
 ### Exemple de requête (fetch)
 
@@ -106,6 +172,8 @@ async function loadPerson(personId: string) {
 
 ### Exemple de mutation privacy
 
+Réservée à un wizard connecté avec le droit d’écriture (cookie de session envoyé avec la requête) ; l’auteur enregistré est celui de la session.
+
 ```graphql
 mutation TogglePrivacy($id: ID!, $public: Boolean!) {
   setPersonPrivacy(id: $id, public: $public) {
@@ -129,7 +197,7 @@ La numérotation Sosa est isolée dans la crate `sosa` afin de rester réutilisa
 
 ## 🧰 Outils complémentaires
 
-- `cli-tools`: `ping-db` vérifie la connectivité, `seed-person` insère un exemple.  
+- `cli-tools`: `ping-db` vérifie la connectivité, `seed-person` insère un exemple, `create-wizard` et `set-password` gèrent les comptes (voir 🔐 Sécurité).
 - `plugins`: enregistreur minimal pour des plugins analytiques (retour JSON).  
 - `export`: helpers JSON/GEDCOM partagés entre API, CLI et batchs.
 

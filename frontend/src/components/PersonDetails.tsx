@@ -50,13 +50,19 @@ interface TogglePrivacyResponse {
 
 interface PersonDetailsProps {
   personId: string | null;
+  /** Le wizard connecté peut-il modifier la fiche ? */
+  canEdit: boolean;
   /** Appelé après un changement de confidentialité réussi. */
   onPrivacyChange?: (id: string, isPublic: boolean) => void;
 }
 
 const DEFAULT_GENERATIONS = 4;
 
-export default function PersonDetails({ personId, onPrivacyChange }: PersonDetailsProps) {
+export default function PersonDetails({
+  personId,
+  canEdit,
+  onPrivacyChange,
+}: PersonDetailsProps) {
   const [generations, setGenerations] = useState(DEFAULT_GENERATIONS);
   const [person, setPerson] = useState<PersonDetailsType | null>(null);
   const [ancestors, setAncestors] = useState<AncestorSummary[]>([]);
@@ -156,17 +162,19 @@ export default function PersonDetails({ personId, onPrivacyChange }: PersonDetai
             <p className="chip">Préfixe : {person.surnamePrefix}</p>
           )}
         </div>
-        <button
-          onClick={handleTogglePrivacy}
-          disabled={updatingPrivacy}
-          className={person.public ? "btn-danger" : "btn-primary"}
-        >
-          {updatingPrivacy
-            ? "Mise à jour…"
-            : person.public
-              ? "Rendre privé"
-              : "Rendre public"}
-        </button>
+        {canEdit && (
+          <button
+            onClick={handleTogglePrivacy}
+            disabled={updatingPrivacy}
+            className={person.public ? "btn-danger" : "btn-primary"}
+          >
+            {updatingPrivacy
+              ? "Mise à jour…"
+              : person.public
+                ? "Rendre privé"
+                : "Rendre public"}
+          </button>
+        )}
       </div>
 
       {error && <p className="error">{error}</p>}
