@@ -4,6 +4,15 @@ Ce dépôt contient la refonte complète de GeneWeb en Rust. L'objectif est de p
 
 ## 🧱 Organisation du workspace
 
+```
+.
+├── Cargo.toml / Cargo.lock   # workspace Rust
+├── rust-toolchain.toml       # toolchain épinglée (nightly-2025-12-08)
+├── crates/                   # backend (11 crates)
+├── frontend/                 # portail admin React + Vite
+└── .github/workflows/ci.yml  # CI Rust + frontend
+```
+
 Workspace Cargo (`Cargo.toml` racine) → 11 crates principales :
 
 | Crate | Rôle |
@@ -22,7 +31,7 @@ Workspace Cargo (`Cargo.toml` racine) → 11 crates principales :
 
 ## 🗄️ Stockage & accès aux données
 
-- **PostgreSQL** : tables `persons`, `families`, `events`, `sources`, etc. Exemple SQL dans `crates/database/migrations/001_initial_schema.sql` (à créer selon les besoins).  
+- **PostgreSQL** : tables `persons`, `families`, `events`, `sources`, etc. Schéma initial dans `crates/database/migrations/001_initial_schema.sql`.  
 - **Neo4j** : stockage des graphes de parenté (`PersonRepository::create_neo4j_node`).  
 - **Redis** : cache objet simple (`person:{uuid}` avec TTL 1h).
 
@@ -65,7 +74,7 @@ L’exécutable boote sur `0.0.0.0:3000` et charge les pools via variables d’e
 ## 🖥️ Portail admin frontend
 
 - Application React + TypeScript (Vite) dans `frontend/`.  
-- `npm install && npm run dev` lance le serveur de dev (port 5173) avec proxy vers `localhost:3000`.  
+- `cd frontend && npm ci && npm run dev` lance le serveur de dev (port 5173) avec proxy vers `localhost:3000`.  
 - `npm run build` produit un bundle prêt à être servi par un CDN ou un reverse proxy simple.  
 - Variable `VITE_GRAPHQL_URL` optionnelle pour cibler une API distante (défaut `/api/graphql`).  
 - Fonctionnalités actuelles : recherche de personnes (`searchPersons`), affichage détaillé + ascendance + consanguinité, calcul de relation (`calculateRelationship`) et bascule de confidentialité (`setPersonPrivacy`).
@@ -166,38 +175,40 @@ registry.register(TitleScanner { meta: /* ... */ });
 
 ## 🚀 Stack technologique
 
-- **Langage** : Rust (toolchain nightly 1.94+ requise pour `edition2024`).
+- **Langage** : Rust (toolchain épinglée dans `rust-toolchain.toml`, crates en édition 2021).
 - **Runtime async** : Tokio.
 - **Base relationnelle** : PostgreSQL + SQLx.
 - **Graphes** : Neo4j (`neo4rs`).
 - **Cache** : Redis (`redis` + connection manager async).
 - **API** : Axum, async-graphql, Tower HTTP, serde/serde_json.
 - **Tracing** : `tracing` + `tracing-subscriber` (init dans `utils`).
-- **CI** : GitHub Actions (`.github/workflows/ci.yml`) exécute `cargo +nightly check --future-incompat-report` + cache Cargo.
+- **CI** : GitHub Actions (`.github/workflows/ci.yml`) exécute `cargo check` (avec `--future-incompat-report`) et `cargo test` sur le workspace, puis `npm ci` + `npm run build` dans `frontend/`.
 
 ## ▶️ Vérifier / développer
 
 ```bash
-# Utiliser la toolchain nightly installée dans l’environnement
-cargo +nightly check
+# rustup sélectionne automatiquement la toolchain de rust-toolchain.toml
+cargo check --workspace
+cargo test --workspace
 
 # Lancer l’API (variables par défaut dans le code)
-cargo +nightly run -p server
+cargo run -p server
+
+# Frontend
+cd frontend && npm ci && npm run build
 ```
 
 Prochaines étapes possibles :
-- Ajouter les migrations SQL effectives (`sqlx migrate`).
 - Finaliser les resolvers GraphQL (mutations famille, privacy, etc.).
-- Brancher un frontend moderne (Svelte/React) sur `/api/graphql`.
 - Étendre le système de plugins (chargement dynamique, sandbox WASM).
 - Surveiller les releases `redis` (≥1.0) et `sqlx` (≥0.8) pour basculer dès que Rust 2024 sera stabilisé.
 
 ## ⚠️ Compatibilité Rust 2024
 
-`cargo +nightly check` signale actuellement des avertissements « future-incompatible » issus de `redis 0.24` et `sqlx-postgres 0.7`. Ces versions s’appuient encore sur des comportements de fallback (`never type`) qui deviendront des erreurs une fois l’édition 2024 stabilisée (prévue Rust 1.85+).  
+`cargo check` signale actuellement des avertissements « future-incompatible » issus de `redis 0.24` et `sqlx-postgres 0.7`. Ces versions s’appuient encore sur des comportements de fallback (`never type`) qui deviendront des erreurs une fois l’édition 2024 stabilisée (prévue Rust 1.85+).  
 
 Plan d’action :
 
-1. Continuer à compiler avec `cargo +nightly check --future-incompat-report` pour surveiller l’état exact des dépendances.  
+1. Continuer à compiler avec `cargo check --future-incompat-report` pour surveiller l’état exact des dépendances.  
 2. Préparer un bump vers `redis 1.0` et `sqlx 0.8` dès leur adoption officielle (elles embarquent déjà les correctifs 2024).  
-3. Intégrer une CI (GitHub Actions) qui exécute `cargo +nightly check` + `cargo report future-incompatibilities` afin d’anticiper toute régression.
+3. La CI (GitHub Actions) exécute `cargo check --future-incompat-report` pour anticiper toute régression.
